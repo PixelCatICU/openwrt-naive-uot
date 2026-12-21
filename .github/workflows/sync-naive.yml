@@ -203,15 +203,17 @@ jobs:
             gh release upload "naive-${TAG}" dist-naive/* --clobber
           else
             gh release create "naive-${TAG}" dist-naive/* \
+              --latest=false \
               --title "NaiveProxy Core ${TAG} (OpenWrt IPKs)" \
               --notes "$NOTES"
           fi
 
           if gh release view "naive-latest" >/dev/null 2>&1; then
-            gh release edit "naive-latest" --title "NaiveProxy Core Latest (${TAG})" --notes "$NOTES"
+            gh release edit "naive-latest" --latest=false --title "NaiveProxy Core Latest (${TAG})" --notes "$NOTES"
             gh release upload "naive-latest" dist-naive/* --clobber
           else
             gh release create "naive-latest" dist-naive/* \
+              --latest=false \
               --title "NaiveProxy Core Latest (${TAG})" \
               --notes "$NOTES"
           fi
