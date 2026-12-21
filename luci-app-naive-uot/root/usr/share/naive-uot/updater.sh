@@ -10,7 +10,7 @@ RULES_DIR="/etc/naive-uot/rules"
 META_DIR="/etc/naive-uot/rules/.meta"
 LOG_FILE="/tmp/naive-uot-update.log"
 TMP_DIR="/tmp/naive-uot-upd"
-PKG_VERSION="1.0.0"
+PKG_VERSION="1.0.1"
 
 mkdir -p "$RULES_DIR" "$META_DIR" "$TMP_DIR"
 

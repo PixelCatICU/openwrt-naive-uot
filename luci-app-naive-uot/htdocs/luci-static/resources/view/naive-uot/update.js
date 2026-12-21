@@ -149,7 +149,7 @@ return view.extend({
 								}
 								vNaiveEl.textContent = (v.naive_local || '-') + '  →  ' + _('最新: ') + (v.naive_latest || 'unknown');
 								vRouterEl.textContent = v.router_local || '-';
-								vPkgEl.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.0.0') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
+								vPkgEl.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.0.1') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
 							}).catch(function(err) {
 								ui.addNotification(null, E('p', _('版本检查失败：') + naiveRpc.errorMessage(err)), 'error');
 							});
