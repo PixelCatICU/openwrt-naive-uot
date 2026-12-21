@@ -8,6 +8,7 @@
 
 return view.extend({
 	load: function() {
+		naiveRpc.ensureStyles();
 		return Promise.all([
 			uci.load('naive-uot'),
 			naiveRpc.status().catch(function() { return {}; }),
@@ -17,6 +18,8 @@ return view.extend({
 
 	render: function(results) {
 		var self = this;
+		naiveRpc.ensureStyles();
+
 		var st = results[1] || {};
 		var customRules = results[2] || {};
 
@@ -32,6 +35,7 @@ return view.extend({
 		];
 
 		var tableHost = E('div');
+		var totalRulesBadge = E('span', { 'class': 'sr-badge sr-badge-blue' });
 		var renderRuleTable;
 
 		var warnUnsavedUrlChanges = function() {
@@ -50,24 +54,24 @@ return view.extend({
 		};
 
 		renderRuleTable = function(meta) {
-			var rows = [
-				E('tr', { 'class': 'tr table-titles' }, [
-					E('th', { 'class': 'th' }, _('黑白名单规则库')),
-					E('th', { 'class': 'th' }, _('条目数')),
-					E('th', { 'class': 'th' }, _('上次更新')),
-					E('th', { 'class': 'th right' }, _('操作'))
-				])
-			];
-
-			ruleDefs.forEach(function(def) {
+			var total = 0;
+			var rows = ruleDefs.map(function(def) {
 				var info = meta[def.key] || { lines: 0, updated: 'never', has_backup: false };
-				rows.push(E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td' }, def.label),
-					E('td', { 'class': 'td' }, String(info.lines || 0)),
-					E('td', { 'class': 'td' }, info.updated || 'never'),
-					E('td', { 'class': 'td right' }, [
+				var lines = Number(info.lines) || 0;
+				total += lines;
+
+				return E('div', { 'class': 'sr-row' }, [
+					E('div', { 'style': 'min-width:0;flex:1 1 auto;' }, [
+						E('div', { 'class': 'sr-row-label' }, def.label),
+						E('div', { 'class': 'sr-row-sub' }, _('上次更新: ') + (info.updated || 'never'))
+					]),
+					E('div', { 'class': 'sr-row-right' }, [
+						E('span', {
+							'class': 'sr-badge ' + (lines > 0 ? 'sr-badge-green' : 'sr-badge-neutral')
+						}, String(lines) + _(' 条')),
 						E('button', {
-							'class': 'btn cbi-button-action',
+							'type': 'button',
+							'class': 'sr-btn sr-btn-primary sr-btn-sm',
 							'click': ui.createHandlerFn(self, function() {
 								warnUnsavedUrlChanges();
 								return naiveRpc.update('rule', def.key).then(function(r) {
@@ -81,9 +85,9 @@ return view.extend({
 								});
 							})
 						}, _('立即更新')),
-						' ',
 						E('button', {
-							'class': 'btn cbi-button-neutral',
+							'type': 'button',
+							'class': 'sr-btn sr-btn-ghost sr-btn-sm',
 							'disabled': !info.has_backup ? 'disabled' : null,
 							'click': ui.createHandlerFn(self, function() {
 								return naiveRpc.update('rollback_rule', def.key).then(function(r) {
@@ -98,27 +102,29 @@ return view.extend({
 							})
 						}, _('回滚'))
 					])
-				]));
+				]);
 			});
 
-			dom.content(tableHost, E('table', { 'class': 'table' }, rows));
+			totalRulesBadge.textContent = _('合计 ') + String(total) + _(' 条');
+			dom.content(tableHost, rows);
 		};
 
 		renderRuleTable(st.rules_meta || {});
 
 		// Local Custom Whitelist / Blacklist Editor
 		var taDirect = E('textarea', {
-			'style': 'width:100%;min-height:110px;font-family:monospace;',
+			'class': 'sr-textarea',
 			'placeholder': '# 每行一条：支持域名后缀、full:精确域名、keyword:关键词、IPv4/IPv6 CIDR\n# 示例:\ncompany-intranet.com\n114.114.114.114/32'
 		}, customRules.direct || '');
 
 		var taProxy = E('textarea', {
-			'style': 'width:100%;min-height:110px;font-family:monospace;',
+			'class': 'sr-textarea',
 			'placeholder': '# 强制走代理的黑名单（优先级高于大陆白名单与内核绕过）\n# 示例:\nopenai.com\nclaude.ai\n1.1.1.1/32'
 		}, customRules.proxy || '');
 
 		var taBlock = E('textarea', {
-			'style': 'width:100%;min-height:90px;font-family:monospace;',
+			'class': 'sr-textarea',
+			'style': 'min-height:90px;',
 			'placeholder': '# 强制屏蔽的域名或 IP（DNS 返回 NXDOMAIN，连接直接丢弃）\n# 示例:\ntracking.example.com'
 		}, customRules.block || '');
 
@@ -178,16 +184,23 @@ return view.extend({
 		o.default = 'direct';
 
 		return m.render().then(function(mapEl) {
-			var listCard = E('div', { 'class': 'cbi-section', 'style': 'padding:12px;margin-bottom:16px;' }, [
-				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;' }, [
-					E('h3', { 'style': 'margin:0;' }, _('远程黑白名单状态与独立更新')),
-					E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
+			mapEl.classList.add('sr-page');
+
+			var listCard = E('div', { 'class': 'sr-card' }, [
+				E('div', { 'class': 'sr-row', 'style': 'background:var(--sr-card-alt);' }, [
+					E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' }, [
+						E('span', {}, _('远程黑白名单状态与独立更新')),
+						totalRulesBadge
+					]),
+					E('div', { 'class': 'sr-row-right' }, [
 						E('button', {
-							'class': 'btn cbi-button-neutral',
+							'type': 'button',
+							'class': 'sr-btn sr-btn-ghost sr-btn-sm',
 							'click': ui.createHandlerFn(self, refreshRuleMeta)
 						}, _('刷新状态')),
 						E('button', {
-							'class': 'btn cbi-button-positive',
+							'type': 'button',
+							'class': 'sr-btn sr-btn-success sr-btn-sm',
 							'click': ui.createHandlerFn(self, function() {
 								warnUnsavedUrlChanges();
 								return naiveRpc.update('rules', '').then(function(r) {
@@ -206,17 +219,30 @@ return view.extend({
 				tableHost
 			]);
 
-			var customCard = E('div', { 'class': 'cbi-section', 'style': 'padding:14px;margin-top:16px;' }, [
-				E('h3', {}, _('本地手动白名单 / 黑名单（保存后热重载，不断网）')),
-				E('h4', {}, _('本地直连白名单（强制直连域名 / IP）')),
+			var customCard = E('div', { 'class': 'sr-card sr-card-pad' }, [
+				E('div', { 'class': 'sr-row-label', 'style': 'margin-bottom:10px;' }, [
+					E('span', {}, _('本地手动白名单 / 黑名单')),
+					E('span', { 'class': 'sr-badge sr-badge-green' }, _('保存后热重载，不断网'))
+				]),
+				E('div', { 'class': 'sr-field-head' }, [
+					E('span', { 'class': 'sr-badge sr-badge-green' }, _('直连')),
+					E('span', {}, _('本地直连白名单（强制直连域名 / IP）'))
+				]),
 				taDirect,
-				E('h4', { 'style': 'margin-top:10px;' }, _('本地代理黑名单（强制代理域名 / IP）')),
+				E('div', { 'class': 'sr-field-head' }, [
+					E('span', { 'class': 'sr-badge sr-badge-blue' }, _('代理')),
+					E('span', {}, _('本地代理黑名单（强制代理域名 / IP）'))
+				]),
 				taProxy,
-				E('h4', { 'style': 'margin-top:10px;' }, _('本地屏蔽黑名单（拦截域名 / IP）')),
+				E('div', { 'class': 'sr-field-head' }, [
+					E('span', { 'class': 'sr-badge sr-badge-red' }, _('屏蔽')),
+					E('span', {}, _('本地屏蔽黑名单（拦截域名 / IP）'))
+				]),
 				taBlock,
-				E('div', { 'style': 'margin-top:10px;' }, [
+				E('div', { 'class': 'sr-btn-row' }, [
 					E('button', {
-						'class': 'btn cbi-button-save',
+						'type': 'button',
+						'class': 'sr-btn sr-btn-primary',
 						'click': ui.createHandlerFn(self, function() {
 							return naiveRpc.saveCustomRules(taDirect.value, taProxy.value, taBlock.value).then(function(r) {
 								if (r && r.ok) {

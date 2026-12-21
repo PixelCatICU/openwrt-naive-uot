@@ -7,11 +7,14 @@
 
 return view.extend({
 	load: function() {
+		naiveRpc.ensureStyles();
 		return uci.load('naive-uot');
 	},
 
 	render: function() {
 		var self = this;
+		naiveRpc.ensureStyles();
+
 		var m, s, o, activeOpt;
 
 		m = new form.Map('naive-uot', _('基本设置与透明代理模式'),
@@ -146,69 +149,116 @@ return view.extend({
 		o.default = '1';
 
 		return m.render().then(function(el) {
-			var backupBar = E('div', { 'class': 'cbi-section', 'style': 'padding:12px;margin-top:14px;' }, [
-				E('h3', {}, _('配置备份与迁移')),
-				E('button', {
-					'class': 'btn cbi-button-action',
-					'click': ui.createHandlerFn(self, function() {
-						return naiveRpc.backupExport().then(function(res) {
-							var text = (res && res.uci) || '';
-							if (!text) {
-								ui.addNotification(null, E('p', _('导出配置为空，请检查服务配置。')), 'warning');
-								return;
-							}
-							var blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-							var url = URL.createObjectURL(blob);
-							var a = document.createElement('a');
-							a.href = url;
-							a.download = 'naive-uot-backup.uci';
-							document.body.appendChild(a);
-							a.click();
-							document.body.removeChild(a);
-							setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
-						}).catch(function(err) {
-							ui.addNotification(null, E('p', _('导出配置备份失败：') + naiveRpc.errorMessage(err)), 'error');
-						});
-					})
-				}, _('导出 UCI 配置备份')),
-				' ',
-				E('button', {
-					'class': 'btn cbi-button-neutral',
-					'click': function() {
-						var ta = E('textarea', { 'style': 'width:100%;min-height:180px;font-family:monospace;' });
-						ui.showModal(_('恢复 UCI 配置备份'), [
-							E('p', {}, _('粘贴此前导出的 naive-uot-backup.uci 内容：')),
-							ta,
-							E('div', { 'class': 'right', 'style': 'margin-top:10px;' }, [
-								E('button', { 'class': 'btn', 'click': ui.hideModal }, _('取消')),
-								' ',
-								E('button', {
-									'class': 'btn cbi-button-positive',
-									'click': ui.createHandlerFn(self, function() {
-										var val = ta.value.trim();
-										if (!val) {
-											ui.addNotification(null, E('p', _('请先粘贴 UCI 备份内容。')), 'warning');
-											return;
-										}
-										return naiveRpc.backupImport(val).then(function(r) {
-											ui.hideModal();
-											if (r && r.ok) {
-												ui.addNotification(null, E('p', _('配置恢复成功！')), 'info');
-												window.location.reload();
-											} else {
-												ui.addNotification(null, E('p', _('配置恢复失败：') + ((r && r.error) || _('格式无效'))), 'error');
-											}
-										}).catch(function(err) {
-											ui.hideModal();
-											ui.addNotification(null, E('p', _('配置恢复失败：') + naiveRpc.errorMessage(err)), 'error');
-										});
-									})
-								}, _('恢复并保存'))
-							])
-						]);
-					}
-				}, _('导入配置恢复'))
+			el.classList.add('sr-page');
+
+			var enabled = (uci.get('naive-uot', 'main', 'enabled') === '1');
+			var proxyMode = (uci.get('naive-uot', 'main', 'proxy_mode') || 'tun').toUpperCase();
+			var routingMode = uci.get('naive-uot', 'main', 'routing_mode') || 'bypass-cn';
+			var dnsMode = uci.get('naive-uot', 'dns', 'mode') || 'realip';
+			var udpEnabled = (uci.get('naive-uot', 'main', 'udp_enabled') !== '0');
+			var uotVer = uci.get('naive-uot', 'main', 'uot_version') || '2';
+			var failover = (uci.get('naive-uot', 'main', 'failover_enabled') === '1');
+
+			var summaryCard = E('div', { 'class': 'sr-card' }, [
+				E('div', { 'class': 'sr-row' }, [
+					E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' }, [
+						E('span', { 'class': 'sr-badge ' + (enabled ? 'sr-badge-green' : 'sr-badge-neutral') },
+							enabled ? _('总开关：已开启') : _('总开关：已关闭')),
+						E('span', { 'class': 'sr-badge sr-badge-blue' }, proxyMode),
+						E('span', { 'class': 'sr-badge sr-badge-blue' },
+							naiveRpc.modeShortLabels[routingMode] || routingMode),
+						E('span', { 'class': 'sr-badge sr-badge-neutral' },
+							'DNS: ' + (dnsMode === 'fakeip' ? 'FakeIP' : 'Real-IP')),
+						E('span', { 'class': 'sr-badge ' + (udpEnabled ? 'sr-badge-green' : 'sr-badge-neutral') },
+							udpEnabled ? ('UoT v' + uotVer) : _('UDP 关闭')),
+						failover ? E('span', { 'class': 'sr-badge sr-badge-amber' }, _('主备故障转移')) : ''
+					])
+				])
 			]);
+
+			var backupBar = E('div', { 'class': 'sr-card' }, [
+				E('div', { 'class': 'sr-row' }, [
+					E('div', {}, [
+						E('div', { 'class': 'sr-row-label' }, _('配置备份与迁移')),
+						E('div', { 'class': 'sr-row-sub' }, _('导出或恢复完整 /etc/config/naive-uot UCI 配置文件'))
+					]),
+					E('div', { 'class': 'sr-row-right' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'sr-btn sr-btn-primary sr-btn-sm',
+							'click': ui.createHandlerFn(self, function() {
+								return naiveRpc.backupExport().then(function(res) {
+									var text = (res && res.uci) || '';
+									if (!text) {
+										ui.addNotification(null, E('p', _('导出配置为空，请检查服务配置。')), 'warning');
+										return;
+									}
+									var blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+									var url = URL.createObjectURL(blob);
+									var a = document.createElement('a');
+									a.href = url;
+									a.download = 'naive-uot-backup.uci';
+									document.body.appendChild(a);
+									a.click();
+									document.body.removeChild(a);
+									setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+								}).catch(function(err) {
+									ui.addNotification(null, E('p', _('导出配置备份失败：') + naiveRpc.errorMessage(err)), 'error');
+								});
+							})
+						}, _('导出 UCI 配置备份')),
+						E('button', {
+							'type': 'button',
+							'class': 'sr-btn sr-btn-ghost sr-btn-sm',
+							'click': function() {
+								var ta = E('textarea', {
+									'class': 'sr-textarea',
+									'style': 'min-height:180px;'
+								});
+								ui.showModal(_('恢复 UCI 配置备份'), [
+									E('div', { 'class': 'sr-page sr-modal-body' }, [
+										E('p', { 'class': 'sr-muted', 'style': 'margin:0 0 10px;' },
+											_('粘贴此前导出的 naive-uot-backup.uci 内容：')),
+										ta,
+										E('div', { 'class': 'sr-btn-row', 'style': 'justify-content:flex-end;' }, [
+											E('button', {
+												'type': 'button',
+												'class': 'sr-btn sr-btn-ghost',
+												'click': ui.hideModal
+											}, _('取消')),
+											E('button', {
+												'type': 'button',
+												'class': 'sr-btn sr-btn-primary',
+												'click': ui.createHandlerFn(self, function() {
+													var val = ta.value.trim();
+													if (!val) {
+														ui.addNotification(null, E('p', _('请先粘贴 UCI 备份内容。')), 'warning');
+														return;
+													}
+													return naiveRpc.backupImport(val).then(function(r) {
+														ui.hideModal();
+														if (r && r.ok) {
+															ui.addNotification(null, E('p', _('配置恢复成功！')), 'info');
+															window.location.reload();
+														} else {
+															ui.addNotification(null, E('p', _('配置恢复失败：') + ((r && r.error) || _('格式无效'))), 'error');
+														}
+													}).catch(function(err) {
+														ui.hideModal();
+														ui.addNotification(null, E('p', _('配置恢复失败：') + naiveRpc.errorMessage(err)), 'error');
+													});
+												})
+											}, _('恢复并保存'))
+										])
+									])
+								]);
+							}
+						}, _('导入配置恢复'))
+					])
+				])
+			]);
+
+			el.insertBefore(summaryCard, el.children[2] || null);
 			el.appendChild(backupBar);
 			return el;
 		});

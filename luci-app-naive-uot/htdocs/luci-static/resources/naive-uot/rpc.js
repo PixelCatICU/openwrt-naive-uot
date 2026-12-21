@@ -82,6 +82,67 @@ return baseclass.extend({
 		params: ['data']
 	}),
 
+	ensureStyles: function() {
+		if (typeof document === 'undefined' || !document.head) return;
+		var id = 'naive-uot-shadowrocket-css';
+		if (document.getElementById(id)) return;
+		var href = '/luci-static/resources/view/naive-uot/shadowrocket.css';
+		if (typeof L !== 'undefined' && typeof L.resource === 'function') {
+			href = L.resource('view/naive-uot/shadowrocket.css');
+		}
+		var link = document.createElement('link');
+		link.id = id;
+		link.rel = 'stylesheet';
+		link.type = 'text/css';
+		link.href = href;
+		document.head.appendChild(link);
+	},
+
+	latencyClass: function(ok, ms) {
+		if (!ok) return 'sr-badge-red';
+		var n = Number(ms);
+		if (!isFinite(n) || n < 0) return 'sr-badge-red';
+		if (n < 150) return 'sr-badge-green';
+		if (n < 350) return 'sr-badge-amber';
+		return 'sr-badge-red';
+	},
+
+	latencyButtonClass: function(ok, ms) {
+		if (!ok) return 'sr-lat-red';
+		var n = Number(ms);
+		if (!isFinite(n) || n < 0) return 'sr-lat-red';
+		if (n < 150) return 'sr-lat-green';
+		if (n < 350) return 'sr-lat-amber';
+		return 'sr-lat-red';
+	},
+
+	runBounded: function(items, limit, worker, shouldContinue) {
+		var list = Array.isArray(items) ? items.slice() : [];
+		var maxConc = Math.max(1, Math.min(Number(limit) || 2, list.length || 1));
+		var nextIdx = 0;
+
+		var runWorker = function() {
+			if (typeof shouldContinue === 'function' && !shouldContinue()) {
+				return Promise.resolve();
+			}
+			if (nextIdx >= list.length) {
+				return Promise.resolve();
+			}
+			var current = list[nextIdx++];
+			return Promise.resolve().then(function() {
+				return worker(current);
+			}).catch(function() {
+				// Errors are handled per-item by worker; keep draining queue safely.
+			}).then(runWorker);
+		};
+
+		var workers = [];
+		for (var i = 0; i < maxConc; i++) {
+			workers.push(runWorker());
+		}
+		return Promise.all(workers);
+	},
+
 	formatBytes: function(bytes) {
 		var n = Math.max(0, Number(bytes) || 0);
 		var units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -111,6 +172,24 @@ return baseclass.extend({
 		if (!err) return _('未知错误');
 		if (typeof err === 'string') return err;
 		return err.message || String(err);
+	},
+
+	modeOrder: [
+		'bypass-cn',
+		'proxy-foreign',
+		'global',
+		'bypass-cn-ip',
+		'custom',
+		'direct'
+	],
+
+	modeShortLabels: {
+		'bypass-cn': _('绕过大陆'),
+		'proxy-foreign': _('仅代理外网'),
+		'global': _('全局上网'),
+		'bypass-cn-ip': _('绕过大陆 IP'),
+		'custom': _('自定义规则'),
+		'direct': _('直连模式')
 	},
 
 	modeLabels: {

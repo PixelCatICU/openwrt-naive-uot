@@ -8,6 +8,7 @@
 
 return view.extend({
 	load: function() {
+		naiveRpc.ensureStyles();
 		return Promise.all([
 			uci.load('naive-uot'),
 			naiveRpc.status().catch(function() { return {}; }),
@@ -17,30 +18,23 @@ return view.extend({
 
 	render: function(results) {
 		var self = this;
+		naiveRpc.ensureStyles();
+
 		var st = results[1] || {};
 		var initLog = (results[2] && results[2].log) || '';
 
-		var vNaiveEl = E('div', { 'class': 'td left' }, st.naive_version || _('未安装'));
-		var vRouterEl = E('div', { 'class': 'td left' }, st.router_version || _('未安装'));
-		var vPkgEl = E('div', { 'class': 'td left' }, _('点击“检查最新版本”获取远端版本'));
-
-		var verBox = E('div', { 'class': 'table' }, [
-			E('div', { 'class': 'tr' }, [
-				E('div', { 'class': 'td left', 'style': 'width:28%' }, _('klzgrad/naiveproxy 内核')),
-				vNaiveEl
-			]),
-			E('div', { 'class': 'tr' }, [
-				E('div', { 'class': 'td left' }, _('Rust naive-router 路由核心')),
-				vRouterEl
-			]),
-			E('div', { 'class': 'tr' }, [
-				E('div', { 'class': 'td left' }, _('OpenWrt 系统架构 / 插件本体')),
-				vPkgEl
-			])
-		]);
+		var vNaiveBadge = E('span', {
+			'class': 'sr-badge ' + (st.naive_exists ? 'sr-badge-green' : 'sr-badge-red')
+		}, st.naive_version || _('未安装'));
+		var vRouterBadge = E('span', {
+			'class': 'sr-badge sr-badge-blue'
+		}, st.router_version || _('未安装'));
+		var vPkgBadge = E('span', {
+			'class': 'sr-badge sr-badge-neutral'
+		}, _('v1.0.2 · 点击“检查最新版本”获取远端版本'));
 
 		var logPre = E('pre', {
-			'style': 'max-height:260px;overflow:auto;background:#111;color:#d6f5d6;padding:10px;border-radius:6px;font-size:12px;'
+			'class': 'sr-log-box'
 		}, initLog || _('暂无更新日志'));
 
 		var lastLogText = initLog;
@@ -121,6 +115,8 @@ return view.extend({
 		};
 
 		return m.render().then(function(mapEl) {
+			mapEl.classList.add('sr-page');
+
 			var triggerUpdate = function(target, okMsg) {
 				return naiveRpc.update(target, '').then(function(r) {
 					if (r && r.ok === false) {
@@ -134,12 +130,12 @@ return view.extend({
 				});
 			};
 
-			var actionPanel = E('div', { 'class': 'cbi-section', 'style': 'padding:14px;margin-bottom:14px;' }, [
-				E('h3', {}, _('当前版本与手动立即更新')),
-				verBox,
-				E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;' }, [
+			var actionPanel = E('div', { 'class': 'sr-card' }, [
+				E('div', { 'class': 'sr-row', 'style': 'background:var(--sr-card-alt);' }, [
+					E('div', { 'class': 'sr-row-label' }, _('当前版本与手动立即更新')),
 					E('button', {
-						'class': 'btn cbi-button-neutral',
+						'type': 'button',
+						'class': 'sr-btn sr-btn-ghost sr-btn-sm',
 						'click': ui.createHandlerFn(self, function() {
 							ui.addNotification(null, E('p', _('正在检查 GitHub 最新版本...')), 'info');
 							return naiveRpc.update('check', '').then(function(v) {
@@ -147,38 +143,62 @@ return view.extend({
 									ui.addNotification(null, E('p', _('版本检查失败：') + ((v && v.error) || '')), 'warning');
 									return;
 								}
-								vNaiveEl.textContent = (v.naive_local || '-') + '  →  ' + _('最新: ') + (v.naive_latest || 'unknown');
-								vRouterEl.textContent = v.router_local || '-';
-								vPkgEl.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.0.1') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
+								vNaiveBadge.className = 'sr-badge sr-badge-green';
+								vNaiveBadge.textContent = (v.naive_local || '-') + '  →  ' + _('最新: ') + (v.naive_latest || 'unknown');
+								vRouterBadge.textContent = v.router_local || '-';
+								vPkgBadge.className = 'sr-badge sr-badge-blue';
+								vPkgBadge.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.0.2') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
 							}).catch(function(err) {
 								ui.addNotification(null, E('p', _('版本检查失败：') + naiveRpc.errorMessage(err)), 'error');
 							});
 						})
-					}, _('检查最新版本')),
-					E('button', {
-						'class': 'btn cbi-button-positive',
-						'click': ui.createHandlerFn(self, function() {
-							return triggerUpdate('naive', _('已开始下载并校验 klzgrad/naiveproxy 最新内核，请关注下方实时日志。'));
-						})
-					}, _('一键安装 / 更新 naive 内核')),
-					E('button', {
-						'class': 'btn cbi-button-action',
-						'click': ui.createHandlerFn(self, function() {
-							return triggerUpdate('rules', _('已开始更新全部白/黑名单规则集，完成后将热重载不断网。'));
-						})
-					}, _('一键更新全部黑白名单')),
-					E('button', {
-						'class': 'btn cbi-button-action',
-						'click': ui.createHandlerFn(self, function() {
-							return triggerUpdate('pkg', _('已开始从 GitHub Releases 检查并升级插件本体...'));
-						})
-					}, _('在线升级插件本体 (.ipk / .apk)'))
+					}, _('检查最新版本'))
+				]),
+				E('div', { 'class': 'sr-row' }, [
+					E('div', { 'class': 'sr-row-label' }, _('klzgrad/naiveproxy 内核')),
+					vNaiveBadge
+				]),
+				E('div', { 'class': 'sr-row' }, [
+					E('div', { 'class': 'sr-row-label' }, _('Rust naive-router 路由核心')),
+					vRouterBadge
+				]),
+				E('div', { 'class': 'sr-row' }, [
+					E('div', { 'class': 'sr-row-label' }, _('OpenWrt 系统架构 / 插件本体')),
+					vPkgBadge
+				]),
+				E('div', { 'class': 'sr-row' }, [
+					E('div', { 'class': 'sr-btn-row', 'style': 'margin-top:0;' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'sr-btn sr-btn-success sr-btn-sm',
+							'click': ui.createHandlerFn(self, function() {
+								return triggerUpdate('naive', _('已开始下载并校验 klzgrad/naiveproxy 最新内核，请关注下方实时日志。'));
+							})
+						}, _('一键安装 / 更新 naive 内核')),
+						E('button', {
+							'type': 'button',
+							'class': 'sr-btn sr-btn-primary sr-btn-sm',
+							'click': ui.createHandlerFn(self, function() {
+								return triggerUpdate('rules', _('已开始更新全部白/黑名单规则集，完成后将热重载不断网。'));
+							})
+						}, _('一键更新全部黑白名单')),
+						E('button', {
+							'type': 'button',
+							'class': 'sr-btn sr-btn-ghost sr-btn-sm',
+							'click': ui.createHandlerFn(self, function() {
+								return triggerUpdate('pkg', _('已开始从 GitHub Releases 检查并升级插件本体...'));
+							})
+						}, _('在线升级插件本体 (.ipk / .apk)'))
+					])
 				])
 			]);
 
-			var logSection = E('div', { 'class': 'cbi-section', 'style': 'padding:14px;margin-top:14px;' }, [
-				E('h3', {}, _('实时更新进度日志')),
-				logPre
+			var logSection = E('div', { 'class': 'sr-card' }, [
+				E('div', { 'class': 'sr-row', 'style': 'background:var(--sr-card-alt);' }, [
+					E('div', { 'class': 'sr-row-label' }, _('实时更新进度日志')),
+					E('span', { 'class': 'sr-badge sr-badge-green' }, _('实时刷新 · 3s'))
+				]),
+				E('div', { 'class': 'sr-card-pad' }, [logPre])
 			]);
 
 			mapEl.insertBefore(actionPanel, mapEl.children[2] || null);

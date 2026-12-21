@@ -7,56 +7,74 @@
 
 return view.extend({
 	load: function() {
+		naiveRpc.ensureStyles();
 		return uci.load('naive-uot');
 	},
 
 	showImportModal: function() {
 		var textarea = E('textarea', {
-			'style': 'width:100%;min-height:160px;font-family:monospace;',
+			'class': 'sr-textarea',
+			'style': 'min-height:160px;',
 			'placeholder': 'naive+https://USER:PASS@proxy.example.com:443?padding=1#Naive-UoT\n' +
 				'或直接粘贴 PixelCatICU/forwardproxy --export-config 导出的 JSON 片段'
 		});
 
 		ui.showModal(_('批量导入节点（URI / JSON）'), [
-			E('p', {}, _('支持每行一条 naive+https:// 或 naive+quic:// 链接，也支持直接粘贴 PixelCatICU/forwardproxy 导出的 JSON 配置块。')),
-			textarea,
-			E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
-				E('button', {
-					'class': 'btn',
-					'click': ui.hideModal
-				}, _('取消')),
-				' ',
-				E('button', {
-					'class': 'btn cbi-button-positive',
-					'click': ui.createHandlerFn(this, function() {
-						var text = textarea.value.trim();
-						if (!text) {
-							ui.addNotification(null, E('p', _('请先粘贴节点链接或 JSON 配置。')), 'warning');
-							return;
-						}
-						return naiveRpc.importNodes(text).then(function(res) {
-							ui.hideModal();
-							if (res && res.ok && res.imported > 0) {
-								ui.addNotification(null, E('p', _('成功导入 ') + res.imported + _(' 个节点！')), 'info');
-								window.location.reload();
-							} else {
-								ui.addNotification(null, E('p', ((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
+			E('div', { 'class': 'sr-page sr-modal-body' }, [
+				E('p', { 'class': 'sr-muted', 'style': 'margin:0 0 10px;' },
+					_('支持每行一条 naive+https:// 或 naive+quic:// 链接，也支持直接粘贴 PixelCatICU/forwardproxy 导出的 JSON 配置块。')),
+				textarea,
+				E('div', { 'class': 'sr-btn-row', 'style': 'justify-content:flex-end;' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'sr-btn sr-btn-ghost',
+						'click': ui.hideModal
+					}, _('取消')),
+					E('button', {
+						'type': 'button',
+						'class': 'sr-btn sr-btn-primary',
+						'click': ui.createHandlerFn(this, function() {
+							var text = textarea.value.trim();
+							if (!text) {
+								ui.addNotification(null, E('p', _('请先粘贴节点链接或 JSON 配置。')), 'warning');
+								return;
 							}
-						}).catch(function(err) {
-							ui.hideModal();
-							ui.addNotification(null, E('p', _('导入节点失败：') + naiveRpc.errorMessage(err)), 'error');
-						});
-					})
-				}, _('导入并保存'))
+							return naiveRpc.importNodes(text).then(function(res) {
+								ui.hideModal();
+								if (res && res.ok && res.imported > 0) {
+									ui.addNotification(null, E('p', _('成功导入 ') + res.imported + _(' 个节点！')), 'info');
+									window.location.reload();
+								} else {
+									ui.addNotification(null, E('p', ((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
+								}
+							}).catch(function(err) {
+								ui.hideModal();
+								ui.addNotification(null, E('p', _('导入节点失败：') + naiveRpc.errorMessage(err)), 'error');
+							});
+						})
+					}, _('导入并保存'))
+				])
 			])
 		]);
 	},
 
 	render: function() {
 		var self = this;
+		naiveRpc.ensureStyles();
+
 		var m, s, o;
 		var activeSec = uci.get('naive-uot', 'main', 'active_node') || '';
 		var backupSec = uci.get('naive-uot', 'main', 'backup_node') || '';
+		var nodeCount = 0;
+		var activeRemark = '';
+		var backupRemark = '';
+
+		uci.sections('naive-uot', 'node', function(sec) {
+			nodeCount++;
+			var label = sec.remark || sec.server || sec['.name'];
+			if (sec['.name'] === activeSec) activeRemark = label;
+			if (sec['.name'] === backupSec) backupRemark = label;
+		});
 
 		var setBtnLabel = function(btn, text) {
 			if (!btn) return;
@@ -65,6 +83,18 @@ return view.extend({
 			} else {
 				btn.textContent = text;
 			}
+		};
+
+		var clearLatencyClasses = function(btn) {
+			if (!btn || !btn.classList) return;
+			btn.classList.remove('sr-lat-green', 'sr-lat-amber', 'sr-lat-red');
+		};
+
+		var routeUrl = function(path) {
+			if (typeof L !== 'undefined' && typeof L.url === 'function') {
+				return L.url(path);
+			}
+			return '#';
 		};
 
 		m = new form.Map('naive-uot', _('节点管理'),
@@ -96,12 +126,12 @@ return view.extend({
 		};
 		o.textvalue = function(sec) {
 			if (sec === activeSec) {
-				return E('span', { 'style': 'color:#2e9e49;font-weight:700;' }, '● ' + _('主节点'));
+				return E('span', { 'class': 'sr-badge sr-badge-blue' }, '● ' + _('主节点'));
 			}
 			if (sec === backupSec) {
-				return E('span', { 'style': 'color:#d9822b;font-weight:700;' }, '◎ ' + _('备用节点'));
+				return E('span', { 'class': 'sr-badge sr-badge-amber' }, '◎ ' + _('备用节点'));
 			}
-			return E('span', { 'style': 'opacity:0.5;' }, _('闲置'));
+			return E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('闲置'));
 		};
 
 		o = s.option(form.Value, 'remark', _('节点备注'));
@@ -112,6 +142,12 @@ return view.extend({
 		o.value('https', 'HTTPS (HTTP/2 — 推荐稳定)');
 		o.value('quic', 'QUIC (HTTP/3)');
 		o.default = 'https';
+		o.textvalue = function(sec) {
+			var v = (uci.get('naive-uot', sec, 'protocol') || 'https').toLowerCase();
+			return E('span', {
+				'class': 'sr-badge ' + (v === 'quic' ? 'sr-badge-amber' : 'sr-badge-blue')
+			}, v === 'quic' ? 'QUIC' : 'HTTPS');
+		};
 
 		o = s.option(form.Value, 'server', _('服务器域名 / IP'));
 		o.rmempty = false;
@@ -139,6 +175,12 @@ return view.extend({
 		o.value('1', _('UoT v1 (sp.udp-over-tcp.arpa — 兼容)'));
 		o.value('0', _('关闭 UDP 转发'));
 		o.default = '2';
+		o.textvalue = function(sec) {
+			var v = String(uci.get('naive-uot', sec, 'uot_version') || '2');
+			if (v === '2') return E('span', { 'class': 'sr-badge sr-badge-green' }, 'UoT v2');
+			if (v === '1') return E('span', { 'class': 'sr-badge sr-badge-blue' }, 'UoT v1');
+			return E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('关闭'));
+		};
 
 		o = s.option(form.Flag, 'padding', _('启用 Naive Padding 长度填充'));
 		o.default = '1';
@@ -226,30 +268,117 @@ return view.extend({
 		o.onclick = function(ev, sec) {
 			var btn = ev.currentTarget;
 			btn.disabled = true;
+			clearLatencyClasses(btn);
 			setBtnLabel(btn, _('测速中...'));
 			return naiveRpc.testNode(sec).then(function(res) {
 				btn.disabled = false;
+				clearLatencyClasses(btn);
 				if (res && res.ok) {
+					btn.classList.add(naiveRpc.latencyButtonClass(true, res.latency_ms));
 					setBtnLabel(btn, res.latency_ms + ' ms');
 				} else {
-					setBtnLabel(btn, _('失败'));
+					btn.classList.add('sr-lat-red');
+					setBtnLabel(btn, _('超时'));
 					ui.addNotification(null, E('p', _('节点测速失败：') + ((res && res.detail) || 'timeout')), 'warning');
 				}
 			}).catch(function(err) {
 				btn.disabled = false;
-				setBtnLabel(btn, _('失败'));
+				clearLatencyClasses(btn);
+				btn.classList.add('sr-lat-red');
+				setBtnLabel(btn, _('超时'));
 				ui.addNotification(null, E('p', _('节点测速请求失败：') + naiveRpc.errorMessage(err)), 'error');
 			});
 		};
 
 		return m.render().then(function(nodeEl) {
-			var toolbar = E('div', { 'style': 'margin-bottom:12px;' }, [
-				E('button', {
-					'class': 'btn cbi-button-add',
-					'click': ui.createHandlerFn(self, self.showImportModal)
-				}, _('一键导入 naive+https:// 链接 / JSON'))
+			nodeEl.classList.add('sr-page');
+
+			var inlineTa = E('textarea', {
+				'class': 'sr-textarea',
+				'style': 'min-height:110px;',
+				'placeholder': 'naive+https://USER:PASS@proxy.example.com:443?padding=1#Naive-UoT\n' +
+					'支持每行一条 naive+https:// / naive+quic:// 链接，或直接粘贴 PixelCatICU/forwardproxy JSON'
+			});
+
+			var importPanel = E('div', { 'class': 'sr-card sr-card-pad', 'style': 'display:none;' }, [
+				E('div', { 'class': 'sr-field-head' }, [
+					E('span', {}, _('批量导入节点（URI / JSON）')),
+					E('span', { 'class': 'sr-badge sr-badge-blue' }, 'naive+https / quic')
+				]),
+				E('div', { 'class': 'sr-muted', 'style': 'margin-bottom:8px;' },
+					_('支持每行一条链接或 PixelCatICU/forwardproxy --export-config 导出的 JSON，自动识别端口与 UoT 参数。')),
+				inlineTa,
+				E('div', { 'class': 'sr-btn-row' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'sr-btn sr-btn-primary sr-btn-sm',
+						'click': ui.createHandlerFn(self, function() {
+							var text = inlineTa.value.trim();
+							if (!text) {
+								ui.addNotification(null, E('p', _('请先粘贴节点链接或 JSON 配置。')), 'warning');
+								return;
+							}
+							return naiveRpc.importNodes(text).then(function(res) {
+								if (res && res.ok && res.imported > 0) {
+									ui.addNotification(null, E('p', _('成功导入 ') + res.imported + _(' 个节点！')), 'info');
+									window.location.reload();
+								} else {
+									ui.addNotification(null, E('p', ((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
+								}
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', _('导入节点失败：') + naiveRpc.errorMessage(err)), 'error');
+							});
+						})
+					}, _('导入并保存')),
+					E('button', {
+						'type': 'button',
+						'class': 'sr-btn sr-btn-ghost sr-btn-sm',
+						'click': function() {
+							importPanel.style.display = 'none';
+						}
+					}, _('收起'))
+				])
 			]);
-			nodeEl.insertBefore(toolbar, nodeEl.children[2] || null);
+
+			var summaryBadges = [
+				E('span', { 'class': 'sr-badge sr-badge-neutral' }, String(nodeCount) + _(' 个节点')),
+				activeRemark
+					? E('span', { 'class': 'sr-badge sr-badge-blue' }, _('主节点: ') + activeRemark)
+					: E('span', { 'class': 'sr-badge sr-badge-amber' }, _('未选择主节点'))
+			];
+			if (backupRemark) {
+				summaryBadges.push(E('span', { 'class': 'sr-badge sr-badge-amber' }, _('备用: ') + backupRemark));
+			}
+
+			var headerCard = E('div', { 'class': 'sr-card' }, [
+				E('div', { 'class': 'sr-row' }, [
+					E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' }, summaryBadges),
+					E('div', { 'class': 'sr-row-right' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'sr-btn sr-btn-primary sr-btn-sm',
+							'click': function() {
+								var open = (importPanel.style.display === 'none');
+								importPanel.style.display = open ? 'block' : 'none';
+								if (open) inlineTa.focus();
+							}
+						}, _('批量导入 URI / JSON')),
+						E('button', {
+							'type': 'button',
+							'class': 'sr-btn sr-btn-ghost sr-btn-sm',
+							'click': ui.createHandlerFn(self, self.showImportModal)
+						}, _('弹窗导入')),
+						E('a', {
+							'class': 'sr-btn sr-btn-ghost sr-btn-sm',
+							'href': routeUrl('admin/services/naive-uot/overview')
+						}, _('返回总览'))
+					])
+				])
+			]);
+
+			var anchor = nodeEl.children[2] || null;
+			nodeEl.insertBefore(headerCard, anchor);
+			nodeEl.insertBefore(importPanel, anchor);
 			return nodeEl;
 		});
 	}

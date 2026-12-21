@@ -6,6 +6,7 @@
 
 return view.extend({
 	load: function() {
+		naiveRpc.ensureStyles();
 		return naiveRpc.logs('router').catch(function() {
 			return { log: '' };
 		});
@@ -13,18 +14,20 @@ return view.extend({
 
 	render: function(initial) {
 		var self = this;
+		naiveRpc.ensureStyles();
+
 		var currentSrc = 'router';
 		var tabBtns = {};
 		var pollFn;
 		var pre = E('pre', {
-			'style': 'min-height:360px;max-height:600px;overflow:auto;background:#111;color:#e6e6e6;padding:12px;border-radius:6px;font-size:12px;line-height:1.45;'
+			'class': 'sr-log-box sr-log-tall'
 		}, (initial && initial.log) || _('暂无日志'));
 
 		var updateTabStyles = function() {
 			Object.keys(tabBtns).forEach(function(k) {
 				var active = (k === currentSrc);
-				tabBtns[k].className = 'btn ' + (active ? 'cbi-button-action' : 'cbi-button-neutral');
-				tabBtns[k].style.fontWeight = active ? '700' : '';
+				tabBtns[k].className = 'sr-seg-btn' + (active ? ' is-active' : '');
+				tabBtns[k].setAttribute('aria-pressed', active ? 'true' : 'false');
 			});
 		};
 
@@ -52,9 +55,11 @@ return view.extend({
 		poll.add(pollFn, 3);
 
 		var mkTab = function(src, label) {
+			var active = (src === currentSrc);
 			var btn = E('button', {
-				'class': 'btn ' + (src === currentSrc ? 'cbi-button-action' : 'cbi-button-neutral'),
-				'style': src === currentSrc ? 'font-weight:700;' : '',
+				'type': 'button',
+				'class': 'sr-seg-btn' + (active ? ' is-active' : ''),
+				'aria-pressed': active ? 'true' : 'false',
 				'click': function() {
 					currentSrc = src;
 					updateTabStyles();
@@ -65,29 +70,42 @@ return view.extend({
 			return btn;
 		};
 
-		return E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, _('实时运行日志与诊断')),
-			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;' }, [
-				mkTab('router', _('Rust 路由与系统日志')),
-				mkTab('naive', _('Naive 内核日志')),
-				mkTab('update', _('自动更新日志')),
-				E('button', {
-					'class': 'btn cbi-button-negative',
-					'click': ui.createHandlerFn(self, function() {
-						return naiveRpc.clearLogs().then(function(r) {
-							if (r && r.ok === false) {
-								ui.addNotification(null, E('p', _('清空日志失败：') + (r.error || '')), 'warning');
-								return;
-							}
-							ui.addNotification(null, E('p', _('日志文件已清空。')), 'info');
-							return fetchLog(true);
-						}).catch(function(err) {
-							ui.addNotification(null, E('p', _('清空日志失败：') + naiveRpc.errorMessage(err)), 'error');
-						});
-					})
-				}, _('清空日志'))
+		return E('div', { 'class': 'cbi-map sr-page' }, [
+			E('div', { 'class': 'sr-header' }, [
+				E('div', {}, [
+					E('h2', { 'class': 'sr-header-title' }, _('实时运行日志与诊断')),
+					E('div', { 'class': 'sr-header-sub' }, _('查看 Rust 路由、Naive 内核与自动更新实时输出'))
+				]),
+				E('span', { 'class': 'sr-badge sr-badge-green' }, _('实时刷新 · 3s'))
 			]),
-			pre
+			E('div', { 'class': 'sr-card' }, [
+				E('div', { 'class': 'sr-row' }, [
+					E('div', { 'class': 'sr-seg', 'role': 'tablist' }, [
+						mkTab('router', _('Rust 路由与系统日志')),
+						mkTab('naive', _('Naive 内核日志')),
+						mkTab('update', _('自动更新日志'))
+					]),
+					E('div', { 'class': 'sr-row-right' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'sr-btn sr-btn-danger sr-btn-sm',
+							'click': ui.createHandlerFn(self, function() {
+								return naiveRpc.clearLogs().then(function(r) {
+									if (r && r.ok === false) {
+										ui.addNotification(null, E('p', _('清空日志失败：') + (r.error || '')), 'warning');
+										return;
+									}
+									ui.addNotification(null, E('p', _('日志文件已清空。')), 'info');
+									return fetchLog(true);
+								}).catch(function(err) {
+									ui.addNotification(null, E('p', _('清空日志失败：') + naiveRpc.errorMessage(err)), 'error');
+								});
+							})
+						}, _('清空日志'))
+					])
+				]),
+				E('div', { 'class': 'sr-card-pad' }, [pre])
+			])
 		]);
 	},
 
