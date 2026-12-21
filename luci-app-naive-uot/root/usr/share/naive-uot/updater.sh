@@ -267,6 +267,40 @@ update_naive_core() {
 	done
 
 	if [ -z "$asset_url" ]; then
+		# Fallback: check PixelCatICU/openwrt-naive-uot synced `naive-latest` release (.ipk, no xz needed!)
+		repo="$(uci -q get naive-uot.update.github_repo || echo 'PixelCatICU/openwrt-naive-uot')"
+		sync_json="${TMP_DIR}/naive_sync_release.json"
+		if download_file "https://api.github.com/repos/${repo}/releases/tags/naive-latest" "$sync_json" 2>/dev/null; then
+			ipk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch}\.ipk$" | head -n 1 || true)"
+			if [ -z "$ipk_url" ]; then
+				arch_base="$(printf '%s' "$arch" | sed 's/_.*//')"
+				ipk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch_base}.*\.ipk$" | head -n 1 || true)"
+			fi
+			if [ -n "$ipk_url" ]; then
+				log "Using synced naiveproxy IPK fallback: $(basename "$ipk_url")"
+				ipk_file="${TMP_DIR}/naiveproxy.ipk"
+				extract_dir="${TMP_DIR}/naive_extract"
+				rm -rf "$ipk_file" "$extract_dir"
+				mkdir -p "$extract_dir"
+				download_file "$ipk_url" "$ipk_file"
+				tar -xzf "$ipk_file" -C "$extract_dir" ./data.tar.gz 2>/dev/null || tar -xzf "$ipk_file" -C "$extract_dir" data.tar.gz
+				tar -xzf "${extract_dir}/data.tar.gz" -C "$extract_dir"
+				new_bin="$(find "$extract_dir" -type f -name naive | head -n 1 || true)"
+				if [ -n "$new_bin" ]; then
+					chmod 755 "$new_bin"
+					new_ver="$("$new_bin" --version 2>&1 | head -n 1 || true)"
+					if [ -n "$new_ver" ]; then
+						was_enabled="$(uci -q get naive-uot.main.enabled || echo 0)"
+						[ -x "$naive_bin" ] && cp -f "$naive_bin" "${naive_bin}.bak"
+						mv -f "$new_bin" "$naive_bin"
+						rm -rf "$ipk_file" "$extract_dir" "$sync_json" "$rel_json"
+						[ "$was_enabled" = "1" ] && /etc/init.d/naive-uot restart >/dev/null 2>&1 || true
+						log "SUCCESS: naive synced from naive-latest IPK (${new_ver})"
+						return 0
+					fi
+				fi
+			fi
+		fi
 		log "ERROR: no matching klzgrad/naiveproxy OpenWrt release asset found for arch '${arch}'"
 		return 1
 	fi

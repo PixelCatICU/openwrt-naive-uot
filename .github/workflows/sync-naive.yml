@@ -1,0 +1,217 @@
+name: Sync Upstream klzgrad/naiveproxy & Build OpenWrt IPKs
+
+on:
+  schedule:
+    - cron: "0 20 * * 0" # 每周一 04:00 (UTC+8) 自动追新 klzgrad/naiveproxy
+  workflow_dispatch:
+    inputs:
+      naive_tag:
+        description: "可选：指定 klzgrad/naiveproxy Release Tag（例如 v154.0.8037.49-5，留空自动追新）"
+        required: false
+        default: ""
+      force:
+        description: "即使版本未变化也强制重新打包发布"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-naive-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-naive:
+    name: Sync klzgrad/naiveproxy & Package OpenWrt IPKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check latest klzgrad/naiveproxy version
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CURRENT="$(tr -d '[:space:]' < NAIVE_VERSION 2>/dev/null || echo '')"
+          if [[ -n "${{ inputs.naive_tag }}" ]]; then
+            TARGET="${{ inputs.naive_tag }}"
+          else
+            TARGET="$(curl -fsSL https://api.github.com/repos/klzgrad/naiveproxy/releases/latest | python3 -c 'import sys,json; print(json.load(sys.stdin)["tag_name"])')"
+          fi
+          echo "current=${CURRENT}" >> "$GITHUB_OUTPUT"
+          echo "target=${TARGET}" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "schedule" ]] && [[ "$CURRENT" == "$TARGET" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Already synced to latest klzgrad/naiveproxy (${TARGET}); skipping."
+          elif [[ "${{ inputs.force }}" != "true" ]] && [[ "$CURRENT" == "$TARGET" ]] && gh release view "naive-${TARGET}" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release naive-${TARGET} already exists; skipping."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Will sync klzgrad/naiveproxy: ${CURRENT:-none} -> ${TARGET}"
+          fi
+
+      - name: Download upstream naiveproxy tarballs & build OpenWrt IPKs
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.check.outputs.target }}"
+          CLEAN_VER="${TAG#v}"
+          mkdir -p dist-naive tmp-naive
+
+          curl -fsSL "https://api.github.com/repos/klzgrad/naiveproxy/releases/tags/${TAG}" -o tmp-naive/release.json
+
+          python3 - "$TAG" "$CLEAN_VER" <<'PYEOF'
+          import hashlib, io, json, os, subprocess, sys, tarfile, urllib.request
+
+          tag, clean_ver = sys.argv[1], sys.argv[2]
+          with open("tmp-naive/release.json", "r", encoding="utf-8") as f:
+              assets = json.load(f).get("assets", [])
+          url_by_name = {a["name"]: a["browser_download_url"] for a in assets}
+
+          # (openwrt_ipk_arch, candidate_upstream_asset_suffixes_in_priority_order)
+          targets = [
+              ("x86_64", ["openwrt-x86_64.tar.xz"]),
+              ("aarch64_generic", ["openwrt-aarch64_generic-static.tar.xz", "openwrt-aarch64_generic.tar.xz"]),
+              ("aarch64_cortex-a53", ["openwrt-aarch64_cortex-a53-static.tar.xz", "openwrt-aarch64_cortex-a53.tar.xz"]),
+              ("aarch64_cortex-a72", ["openwrt-aarch64_cortex-a72-static.tar.xz", "openwrt-aarch64_cortex-a72.tar.xz"]),
+              ("aarch64_cortex-a76", ["openwrt-aarch64_cortex-a76.tar.xz", "openwrt-aarch64_generic-static.tar.xz"]),
+              ("arm_cortex-a7_neon-vfpv4", ["openwrt-arm_cortex-a7_neon-vfpv4-static.tar.xz", "openwrt-arm_cortex-a7_neon-vfpv4.tar.xz"]),
+              ("arm_cortex-a9_vfpv3-d16", ["openwrt-arm_cortex-a9_vfpv3-d16.tar.xz", "openwrt-arm_cortex-a9-static.tar.xz"]),
+              ("mipsel_24kc", ["openwrt-mipsel_24kc-static.tar.xz", "openwrt-mipsel_24kc.tar.xz"]),
+              ("riscv64_riscv64", ["openwrt-riscv64.tar.xz"]),
+              ("loongarch64", ["openwrt-loongarch64.tar.xz"]),
+          ]
+
+          FIXED_MTIME = 1735689600
+          def make_tar_gz(entries):
+              buf = io.BytesIO()
+              with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                  for arcname, data, mode in entries:
+                      ti = tarfile.TarInfo(name=arcname)
+                      ti.uid = ti.gid = 0
+                      ti.uname = ti.gname = "root"
+                      ti.mtime = FIXED_MTIME
+                      if data is None:
+                          ti.type = tarfile.DIRTYPE
+                          ti.mode = mode
+                          tf.addfile(ti)
+                      else:
+                          ti.type = tarfile.REGTYPE
+                          ti.mode = mode
+                          ti.size = len(data)
+                          tf.addfile(ti, io.BytesIO(data))
+              return buf.getvalue()
+
+          checksums = []
+          for owrt_arch, suffixes in targets:
+              chosen_name = None
+              for suf in suffixes:
+                  for name in url_by_name:
+                      if name.endswith(suf):
+                          chosen_name = name
+                          break
+                  if chosen_name:
+                      break
+              if not chosen_name:
+                  print(f"SKIP {owrt_arch}: no matching upstream asset")
+                  continue
+
+              url = url_by_name[chosen_name]
+              dl_path = os.path.join("tmp-naive", chosen_name)
+              if not os.path.exists(dl_path):
+                  print(f"Downloading {chosen_name} ...")
+                  urllib.request.urlretrieve(url, dl_path)
+
+              naive_bytes = None
+              with tarfile.open(dl_path, "r:xz") as tf:
+                  for m in tf.getmembers():
+                      if m.isfile() and os.path.basename(m.name) == "naive":
+                          naive_bytes = tf.extractfile(m).read()
+                          break
+              if not naive_bytes:
+                  print(f"ERROR: 'naive' binary not found in {chosen_name}")
+                  continue
+
+              size_kb = len(naive_bytes) // 1024 + 1
+              ctrl = f"""Package: naiveproxy
+          Version: {clean_ver}-1
+          Depends: libc
+          Section: net
+          Architecture: {owrt_arch}
+          Installed-Size: {size_kb}
+          Maintainer: PixelCatICU <PixelCatICU@users.noreply.github.com>
+          Description: Official klzgrad/naiveproxy ({tag}) Chromium network stack binary repackaged for OpenWrt ({owrt_arch}).
+          """.lstrip().encode()
+              ctrl = "\n".join(line.strip() for line in ctrl.decode().splitlines()).encode() + b"\n"
+
+              data_tar = make_tar_gz([
+                  ("./usr", None, 0o755),
+                  ("./usr/bin", None, 0o755),
+                  ("./usr/bin/naive", naive_bytes, 0o755),
+              ])
+              ctrl_tar = make_tar_gz([("./control", ctrl, 0o644)])
+              ipk_bytes = make_tar_gz([
+                  ("./debian-binary", b"2.0\n", 0o644),
+                  ("./data.tar.gz", data_tar, 0o644),
+                  ("./control.tar.gz", ctrl_tar, 0o644),
+              ])
+              out_name = f"naiveproxy_{clean_ver}-1_{owrt_arch}.ipk"
+              out_path = os.path.join("dist-naive", out_name)
+              with open(out_path, "wb") as f:
+                  f.write(ipk_bytes)
+              sha = hashlib.sha256(ipk_bytes).hexdigest()
+              checksums.append((out_name, sha))
+              print(f"Built {out_name} ({len(ipk_bytes)//1024} KiB)")
+
+          with open("dist-naive/SHA256SUMS", "w", encoding="utf-8") as f:
+              for name, sha in checksums:
+                  f.write(f"{sha}  {name}\n")
+          print(f"Total naiveproxy IPKs built: {len(checksums)}")
+          PYEOF
+          ls -lh dist-naive/
+
+      - name: Update NAIVE_VERSION on main
+        if: steps.check.outputs.skip != 'true' && steps.check.outputs.current != steps.check.outputs.target
+        run: |
+          set -euo pipefail
+          echo "${{ steps.check.outputs.target }}" > NAIVE_VERSION
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add NAIVE_VERSION
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync klzgrad/naiveproxy to ${{ steps.check.outputs.target }}"
+            git push origin HEAD:main
+          fi
+
+      - name: Publish Archived Release (naive-<tag>) & Rolling Release (naive-latest)
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.check.outputs.target }}"
+          NOTES="Synced official [klzgrad/naiveproxy ${TAG}](https://github.com/klzgrad/naiveproxy/releases/tag/${TAG}) OpenWrt binaries packaged as ready-to-install \`.ipk\` files for \`luci-app-naive-uot\`."
+
+          if gh release view "naive-${TAG}" >/dev/null 2>&1; then
+            gh release upload "naive-${TAG}" dist-naive/* --clobber
+          else
+            gh release create "naive-${TAG}" dist-naive/* \
+              --title "NaiveProxy Core ${TAG} (OpenWrt IPKs)" \
+              --notes "$NOTES"
+          fi
+
+          if gh release view "naive-latest" >/dev/null 2>&1; then
+            gh release edit "naive-latest" --title "NaiveProxy Core Latest (${TAG})" --notes "$NOTES"
+            gh release upload "naive-latest" dist-naive/* --clobber
+          else
+            gh release create "naive-latest" dist-naive/* \
+              --title "NaiveProxy Core Latest (${TAG})" \
+              --notes "$NOTES"
+          fi
