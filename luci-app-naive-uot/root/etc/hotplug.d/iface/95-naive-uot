@@ -1,0 +1,5 @@
+#!/bin/sh
+[ "$ACTION" = "ifup" ] || exit 0
+ENABLED="$(uci -q get naive-uot.main.enabled || echo 0)"
+[ "$ENABLED" = "1" ] || exit 0
+/usr/share/naive-uot/firewall.sh restart >/dev/null 2>&1 || true

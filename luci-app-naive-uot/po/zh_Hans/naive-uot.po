@@ -1,0 +1,25 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "NaiveProxy UoT"
+msgstr "NaiveProxy UoT"
+
+msgid "Overview"
+msgstr "总览"
+
+msgid "Nodes"
+msgstr "节点管理"
+
+msgid "Settings"
+msgstr "基本设置"
+
+msgid "Routing & Lists"
+msgstr "分流与黑白名单"
+
+msgid "Auto-Update"
+msgstr "自动更新"
+
+msgid "Logs"
+msgstr "运行日志"

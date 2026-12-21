@@ -1,0 +1,256 @@
+//! Local loopback HTTP/JSON control & telemetry API (`127.0.0.1:19090`) for LuCI rpcd.
+
+use crate::dns::wire::{build_query, QTYPE_A};
+use crate::inbound::RouterContext;
+use crate::socks5::{dial_direct_tcp, socks5_connect, TargetAddr};
+use crate::uot::UotConn;
+use serde::Serialize;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Serialize)]
+struct StatusResponse {
+    version: &'static str,
+    uptime_secs: u64,
+    proxy_mode: crate::config::ProxyMode,
+    routing_mode: crate::config::RoutingMode,
+    dns_mode: crate::config::DnsMode,
+    ipv6: bool,
+    udp_enabled: bool,
+    uot_version: u8,
+    block_quic_udp443: bool,
+    tx_bytes: u64,
+    rx_bytes: u64,
+    active_tcp: u64,
+    active_udp: u64,
+    total_tcp: u64,
+    total_udp: u64,
+    upstream: crate::inbound::UpstreamStatus,
+    rules: crate::router::RuleStats,
+}
+
+#[derive(Serialize)]
+struct ProbeItem {
+    ok: bool,
+    latency_ms: u64,
+    detail: String,
+}
+
+#[derive(Serialize)]
+struct ProbeResponse {
+    direct_cn: ProbeItem,
+    proxy_tcp: ProbeItem,
+    proxy_uot: ProbeItem,
+}
+
+pub async fn serve_api(ctx: Arc<RouterContext>) -> io::Result<()> {
+    let listener = TcpListener::bind(&ctx.cfg.api.listen).await?;
+    eprintln!("[api] listening on http://{}", ctx.cfg.api.listen);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let c = ctx.clone();
+        tokio::spawn(async move {
+            let _ = handle_http_api(c, stream).await;
+        });
+    }
+}
+
+async fn handle_http_api(ctx: Arc<RouterContext>, mut stream: TcpStream) -> io::Result<()> {
+    let mut buf = [0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "api read timeout"))??;
+    if n == 0 {
+        return Ok(());
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let path_and_query = parts.next().unwrap_or("/");
+    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+
+    let (status_line, body) = match (method, path) {
+        ("GET", "/status") => {
+            let rules_stats = ctx.rules.read().unwrap().stats();
+            let resp = StatusResponse {
+                version: env!("CARGO_PKG_VERSION"),
+                uptime_secs: ctx.stats.start_time.elapsed().as_secs(),
+                proxy_mode: ctx.cfg.proxy_mode,
+                routing_mode: ctx.cfg.routing_mode,
+                dns_mode: ctx.cfg.dns.mode,
+                ipv6: ctx.cfg.ipv6,
+                udp_enabled: ctx.cfg.udp_enabled,
+                uot_version: ctx.cfg.uot_version,
+                block_quic_udp443: ctx.cfg.block_quic_udp443,
+                tx_bytes: ctx.stats.tx_bytes.load(Ordering::Relaxed),
+                rx_bytes: ctx.stats.rx_bytes.load(Ordering::Relaxed),
+                active_tcp: ctx.stats.active_tcp.load(Ordering::Relaxed),
+                active_udp: ctx.stats.active_udp.load(Ordering::Relaxed),
+                total_tcp: ctx.stats.total_tcp.load(Ordering::Relaxed),
+                total_udp: ctx.stats.total_udp.load(Ordering::Relaxed),
+                upstream: ctx.upstream.status(),
+                rules: rules_stats,
+            };
+            ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
+        }
+        ("POST", "/reload") | ("GET", "/reload") => {
+            let stats = ctx.reload_rules();
+            (
+                "200 OK",
+                serde_json::json!({ "ok": true, "rules": stats }).to_string(),
+            )
+        }
+        ("GET", "/probe") => {
+            let resp = run_probes(&ctx).await;
+            ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
+        }
+        ("GET", "/test-socks") => {
+            let addr = query_param(query, "addr")
+                .unwrap_or_else(|| ctx.upstream.active_socks());
+            let item = probe_socks_tcp(&addr, &ctx.cfg.upstream.probe_host, ctx.cfg.upstream.probe_port).await;
+            ("200 OK", serde_json::to_string(&item).unwrap_or_default())
+        }
+        _ => (
+            "404 Not Found",
+            serde_json::json!({ "error": "not found" }).to_string(),
+        ),
+    };
+
+    let response = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    Ok(())
+}
+
+async fn run_probes(ctx: &Arc<RouterContext>) -> ProbeResponse {
+    let socks = ctx.upstream.active_socks();
+    let so_mark = ctx.cfg.so_mark;
+    let uot_ver = ctx.cfg.uot_version;
+    let probe_host = ctx.cfg.upstream.probe_host.clone();
+    let probe_port = ctx.cfg.upstream.probe_port;
+
+    let (direct_cn, proxy_tcp, proxy_uot) = tokio::join!(
+        probe_direct_cn(so_mark),
+        probe_socks_tcp(&socks, &probe_host, probe_port),
+        probe_proxy_uot(&socks, uot_ver)
+    );
+    ProbeResponse {
+        direct_cn,
+        proxy_tcp,
+        proxy_uot,
+    }
+}
+
+async fn probe_direct_cn(so_mark: u32) -> ProbeItem {
+    let t0 = Instant::now();
+    let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 443);
+    match dial_direct_tcp(target, so_mark, Duration::from_secs(4)).await {
+        Ok(_) => ProbeItem {
+            ok: true,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            detail: "223.5.5.5:443".to_string(),
+        },
+        Err(e) => ProbeItem {
+            ok: false,
+            latency_ms: 0,
+            detail: e.to_string(),
+        },
+    }
+}
+
+async fn probe_socks_tcp(socks: &str, host: &str, port: u16) -> ProbeItem {
+    let t0 = Instant::now();
+    let target = TargetAddr::Domain(host.to_string(), port);
+    match socks5_connect(socks, &target, Duration::from_secs(6)).await {
+        Ok(mut stream) => {
+            let req = format!("HEAD /generate_204 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(req.as_bytes()).await;
+            let mut resp = [0u8; 64];
+            let read_ok = tokio::time::timeout(Duration::from_secs(4), stream.read(&mut resp))
+                .await
+                .map(|r| r.map(|n| n > 0).unwrap_or(false))
+                .unwrap_or(false);
+            ProbeItem {
+                ok: read_ok,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                detail: format!("{host}:{port} via {socks}"),
+            }
+        }
+        Err(e) => ProbeItem {
+            ok: false,
+            latency_ms: 0,
+            detail: e.to_string(),
+        },
+    }
+}
+
+async fn probe_proxy_uot(socks: &str, uot_version: u8) -> ProbeItem {
+    if uot_version == 0 {
+        return ProbeItem {
+            ok: false,
+            latency_ms: 0,
+            detail: "UoT disabled".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let dns_dst = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+    let mut conn = match UotConn::dial_connected(socks, uot_version, dns_dst.clone(), Duration::from_secs(6)).await {
+        Ok(c) => c,
+        Err(e) => {
+            return ProbeItem {
+                ok: false,
+                latency_ms: 0,
+                detail: e.to_string(),
+            }
+        }
+    };
+    let query = build_query(0x1337, "cloudflare.com", QTYPE_A);
+    if let Err(e) = conn.send_packet(&dns_dst, &query).await {
+        return ProbeItem {
+            ok: false,
+            latency_ms: 0,
+            detail: e.to_string(),
+        };
+    }
+    match tokio::time::timeout(Duration::from_secs(5), conn.recv_packet()).await {
+        Ok(Ok((_, resp))) if resp.len() >= 12 && resp[0] == 0x13 && resp[1] == 0x37 => ProbeItem {
+            ok: true,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            detail: format!("UoT v{uot_version} DNS 1.1.1.1:53 OK"),
+        },
+        Ok(Ok(_)) => ProbeItem {
+            ok: false,
+            latency_ms: 0,
+            detail: "unexpected DNS reply".to_string(),
+        },
+        Ok(Err(e)) => ProbeItem {
+            ok: false,
+            latency_ms: 0,
+            detail: e.to_string(),
+        },
+        Err(_) => ProbeItem {
+            ok: false,
+            latency_ms: 0,
+            detail: "UoT probe timeout".to_string(),
+        },
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(crate::uri::percent_decode(v));
+            }
+        }
+    }
+    None
+}

@@ -1,0 +1,183 @@
+'use strict';
+'require view';
+'require form';
+'require uci';
+'require ui';
+'require naive-uot.rpc as naiveRpc';
+
+return view.extend({
+	load: function() {
+		return Promise.all([
+			uci.load('naive-uot'),
+			naiveRpc.status(),
+			naiveRpc.getCustomRules()
+		]);
+	},
+
+	render: function(results) {
+		var st = results[1] || {};
+		var customRules = results[2] || {};
+		var meta = st.rules_meta || {};
+
+		var ruleDefs = [
+			{ key: 'chinalist', label: _('大陆直连域名白名单 (chinalist)') },
+			{ key: 'chnroute', label: _('大陆直连 IPv4 白名单 (chnroute)') },
+			{ key: 'chnroute6', label: _('大陆直连 IPv6 白名单 (chnroute6)') },
+			{ key: 'gfwlist', label: _('外网代理黑名单 (GFWList / Proxy List)') },
+			{ key: 'adblock', label: _('广告/恶意域名屏蔽黑名单 (AdBlock)') },
+			{ key: 'remote_whitelist', label: _('自定义远程白名单订阅 (强制直连)') },
+			{ key: 'remote_blacklist', label: _('自定义远程代理黑名单订阅 (强制代理)') },
+			{ key: 'remote_blocklist', label: _('自定义远程屏蔽黑名单订阅 (强制拦截)') }
+		];
+
+		var rows = [
+			E('tr', { 'class': 'tr table-titles' }, [
+				E('th', { 'class': 'th' }, _('黑白名单规则库')),
+				E('th', { 'class': 'th' }, _('条目数')),
+				E('th', { 'class': 'th' }, _('上次更新')),
+				E('th', { 'class': 'th right' }, _('操作'))
+			])
+		];
+
+		ruleDefs.forEach(function(def) {
+			var info = meta[def.key] || { lines: 0, updated: 'never', has_backup: false };
+			rows.push(E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td' }, def.label),
+				E('td', { 'class': 'td' }, String(info.lines || 0)),
+				E('td', { 'class': 'td' }, info.updated || 'never'),
+				E('td', { 'class': 'td right' }, [
+					E('button', {
+						'class': 'btn cbi-button-action',
+						'click': function() {
+							return naiveRpc.update('rule', def.key).then(function() {
+								ui.addNotification(null, E('p', _('已触发更新：') + def.label + _('，完成后自动热重载不断网。')), 'info');
+							});
+						}
+					}, _('立即更新')),
+					' ',
+					E('button', {
+						'class': 'btn cbi-button-neutral',
+						'disabled': !info.has_backup ? 'disabled' : null,
+						'click': function() {
+							return naiveRpc.update('rollback_rule', def.key).then(function(r) {
+								ui.addNotification(null, E('p', (r && r.ok) ? _('已回滚上一版规则并热重载。') : _('没有可回滚的备份。')), 'info');
+							});
+						}
+					}, _('回滚'))
+				])
+			]));
+		});
+
+		// Local Custom Whitelist / Blacklist Editor
+		var taDirect = E('textarea', {
+			'style': 'width:100%;min-height:110px;font-family:monospace;',
+			'placeholder': '# 每行一条：支持域名后缀、full:精确域名、keyword:关键词、IPv4/IPv6 CIDR\n# 示例:\ncompany-intranet.com\n114.114.114.114/32'
+		}, customRules.direct || '');
+
+		var taProxy = E('textarea', {
+			'style': 'width:100%;min-height:110px;font-family:monospace;',
+			'placeholder': '# 强制走代理的黑名单（优先级高于大陆白名单与内核绕过）\n# 示例:\nopenai.com\nclaude.ai\n1.1.1.1/32'
+		}, customRules.proxy || '');
+
+		var taBlock = E('textarea', {
+			'style': 'width:100%;min-height:90px;font-family:monospace;',
+			'placeholder': '# 强制屏蔽的域名或 IP（DNS 返回 NXDOMAIN，连接直接丢弃）\n# 示例:\ntracking.example.com'
+		}, customRules.block || '');
+
+		// UCI Map for Remote Rule Subscription URLs + LAN Device ACL
+		var m = new form.Map('naive-uot', _('分流规则、黑白名单与局域网设备控制'),
+			_('优先级链：① 代理节点防环路与局域网段 → ② 局域网设备 ACL → ③ 屏蔽/广告黑名单 → ④ 直连白名单 → ⑤ 代理黑名单 → ⑥ 主分流模式。'));
+
+		var s = m.section(form.NamedSection, 'rules', 'rules', _('远程白名单 / 黑名单订阅源设置'));
+		var addRuleOpt = function(enKey, urlKey, title, urlDesc) {
+			var o = s.option(form.Flag, enKey, _('启用 ') + title);
+			o.default = enKey.indexOf('remote_') === -1 ? '1' : '0';
+			var u = s.option(form.Value, urlKey, title + _(' 订阅 URL'));
+			u.depends(enKey, '1');
+			if (urlDesc) u.description = urlDesc;
+		};
+		addRuleOpt('enable_chinalist', 'url_chinalist', _('大陆域名白名单'));
+		var enCn = s.option(form.Flag, 'enable_chnroute', _('启用大陆 IPv4/IPv6 白名单 (chnroute)'));
+		enCn.default = '1';
+		var uCn4 = s.option(form.Value, 'url_chnroute', _('大陆 IPv4 白名单 URL'));
+		uCn4.depends('enable_chnroute', '1');
+		var uCn6 = s.option(form.Value, 'url_chnroute6', _('大陆 IPv6 白名单 URL'));
+		uCn6.depends('enable_chnroute', '1');
+
+		addRuleOpt('enable_gfwlist', 'url_gfwlist', _('外网代理黑名单 (GFWList)'));
+		addRuleOpt('enable_adblock', 'url_adblock', _('广告屏蔽黑名单 (AdBlock)'));
+		addRuleOpt('enable_remote_whitelist', 'url_remote_whitelist', _('自定义远程直连白名单'), _('每行支持域名、full:、keyword: 或 IP/CIDR'));
+		addRuleOpt('enable_remote_blacklist', 'url_remote_blacklist', _('自定义远程代理黑名单'), _('强制走代理的远程订阅列表'));
+		addRuleOpt('enable_remote_blocklist', 'url_remote_blocklist', _('自定义远程屏蔽黑名单'), _('强制拦截的远程订阅列表'));
+
+		var acl = m.section(form.NamedSection, 'lan_acl', 'lan_acl', _('局域网设备访问控制 (LAN ACL)'));
+		var oDef = acl.option(form.ListValue, 'default_policy', _('未匹配设备的默认策略'));
+		oDef.value('default', _('跟随主分流模式（默认）'));
+		oDef.value('whitelist-only', _('仅下方列表中的设备允许代理（其余设备全部直连）'));
+		oDef.default = 'default';
+
+		var devs = m.section(form.GridSection, 'lan_device', _('指定局域网设备规则'));
+		devs.addremove = true;
+		devs.anonymous = true;
+
+		var o;
+		o = devs.option(form.Value, 'remark', _('设备备注'));
+		o.placeholder = 'AppleTV / NAS / 手机';
+
+		o = devs.option(form.Value, 'ip', _('局域网 IP（可选，优先于 MAC）'));
+		o.datatype = 'ipaddr';
+		o.placeholder = '192.168.1.50';
+
+		o = devs.option(form.Value, 'mac', _('MAC 地址（可选）'));
+		o.datatype = 'macaddr';
+		o.placeholder = 'AA:BB:CC:DD:EE:FF';
+
+		o = devs.option(form.ListValue, 'policy', _('独立分流策略'));
+		o.value('direct', _('白名单设备：永远直连（不走代理）'));
+		o.value('global', _('黑名单设备：强制全局上网'));
+		o.value('bypass-cn', _('绕过大陆'));
+		o.value('proxy-foreign', _('仅代理外网 (GFWList)'));
+		o.default = 'direct';
+
+		return m.render().then(function(mapEl) {
+			var listCard = E('div', { 'class': 'cbi-section', 'style': 'padding:12px;margin-bottom:16px;' }, [
+				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;' }, [
+					E('h3', { 'style': 'margin:0;' }, _('远程黑白名单状态与独立更新')),
+					E('button', {
+						'class': 'btn cbi-button-positive',
+						'click': function() {
+							return naiveRpc.update('rules', '').then(function() {
+								ui.addNotification(null, E('p', _('已启动全部已启用白名单/黑名单的批量更新（可在“自动更新”或“日志”页查看进度）。')), 'info');
+							});
+						}
+					}, _('一键更新全部黑白名单'))
+				]),
+				E('table', { 'class': 'table' }, rows)
+			]);
+
+			var customCard = E('div', { 'class': 'cbi-section', 'style': 'padding:14px;margin-top:16px;' }, [
+				E('h3', {}, _('本地手动白名单 / 黑名单（保存后热重载，不断网）')),
+				E('h4', {}, _('本地直连白名单（强制直连域名 / IP）')),
+				taDirect,
+				E('h4', { 'style': 'margin-top:10px;' }, _('本地代理黑名单（强制代理域名 / IP）')),
+				taProxy,
+				E('h4', { 'style': 'margin-top:10px;' }, _('本地屏蔽黑名单（拦截域名 / IP）')),
+				taBlock,
+				E('div', { 'style': 'margin-top:10px;' }, [
+					E('button', {
+						'class': 'btn cbi-button-save',
+						'click': function() {
+							return naiveRpc.saveCustomRules(taDirect.value, taProxy.value, taBlock.value).then(function() {
+								ui.addNotification(null, E('p', _('本地黑白名单已保存并热重载生效！')), 'info');
+							});
+						}
+					}, _('保存本地黑白名单并热重载'))
+				])
+			]);
+
+			mapEl.insertBefore(listCard, mapEl.children[2] || null);
+			mapEl.appendChild(customCard);
+			return mapEl;
+		});
+	}
+});

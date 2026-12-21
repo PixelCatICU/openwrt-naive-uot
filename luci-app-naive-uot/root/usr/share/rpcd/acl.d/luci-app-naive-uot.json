@@ -1,0 +1,32 @@
+{
+	"luci-app-naive-uot": {
+		"description": "Grant LuCI access to NaiveProxy UoT configuration and management",
+		"read": {
+			"uci": [ "naive-uot" ],
+			"ubus": {
+				"luci.naive-uot": [
+					"status",
+					"probe",
+					"test_node",
+					"get_custom_rules",
+					"logs",
+					"backup_export"
+				]
+			}
+		},
+		"write": {
+			"uci": [ "naive-uot" ],
+			"ubus": {
+				"luci.naive-uot": [
+					"toggle",
+					"set_mode",
+					"action",
+					"import_nodes",
+					"save_custom_rules",
+					"update",
+					"backup_import"
+				]
+			}
+		}
+	}
+}

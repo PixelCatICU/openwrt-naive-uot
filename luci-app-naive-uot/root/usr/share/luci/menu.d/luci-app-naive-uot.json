@@ -1,0 +1,61 @@
+{
+	"admin/services/naive-uot": {
+		"title": "NaiveProxy UoT",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-naive-uot" ],
+			"uci": { "naive-uot": true }
+		}
+	},
+	"admin/services/naive-uot/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "naive-uot/overview"
+		}
+	},
+	"admin/services/naive-uot/nodes": {
+		"title": "Nodes",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "naive-uot/nodes"
+		}
+	},
+	"admin/services/naive-uot/settings": {
+		"title": "Settings",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "naive-uot/settings"
+		}
+	},
+	"admin/services/naive-uot/routing": {
+		"title": "Routing & Lists",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "naive-uot/routing"
+		}
+	},
+	"admin/services/naive-uot/update": {
+		"title": "Auto-Update",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "naive-uot/update"
+		}
+	},
+	"admin/services/naive-uot/logs": {
+		"title": "Logs",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "naive-uot/logs"
+		}
+	}
+}
