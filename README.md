@@ -82,6 +82,7 @@ cd .. && ./scripts/build-ipk.sh
 ## 相关项目与致谢
 
 - 配套 VPS 服务端：[`PixelCatICU/forwardproxy`](https://github.com/PixelCatICU/forwardproxy)（Caddy NaïveProxy + SagerNet UoT v1/v2 + sing-quic BBRv1）
+- 配套全平台客户端：[`PixelCatICU/naive-uot-client`](https://github.com/PixelCatICU/naive-uot-client)（Android / macOS / Windows / Linux，Slint 原生零 WebView + 同源纯 Rust 核心）
 - 上游传输内核：[`klzgrad/naiveproxy`](https://github.com/klzgrad/naiveproxy)
 - UoT 协议规范：[`SagerNet/sing`](https://github.com/SagerNet/sing/tree/main/common/uot)
 - License：[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)
