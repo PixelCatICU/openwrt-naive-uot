@@ -813,11 +813,13 @@ async fn test_tun_smoltcp_full_handshake_transfer_and_cleanup() {
     let mut echo_task = None;
 
     for _ in 0..4000 {
+        let mut moved = false;
         let now = SmolInstant::now();
         cli_iface.poll(now, &mut cli_dev, &mut cli_sockets);
 
         // Deliver client -> server TUN packets
         while let Some(pkt) = cli_dev.tx_queue.pop_front() {
+            moved = true;
             if let IngestEvent::NewTcp { src, dst, stream } = server_stack.ingest_packet(&pkt) {
                 assert_eq!(src, "192.168.1.50:49152".parse::<SocketAddr>().unwrap());
                 assert_eq!(dst, "93.184.216.34:443".parse::<SocketAddr>().unwrap());
@@ -841,6 +843,7 @@ async fn test_tun_smoltcp_full_handshake_transfer_and_cleanup() {
 
         // Deliver server -> client TUN packets
         while let Some(pkt) = server_stack.dev.tx_queue.pop_front() {
+            moved = true;
             cli_dev.rx_queue.push_back(pkt);
         }
 
@@ -849,16 +852,23 @@ async fn test_tun_smoltcp_full_handshake_transfer_and_cleanup() {
         let cs = cli_sockets.get_mut::<smol_tcp::Socket>(cli_handle);
         if cs.can_send() && sent_off < payload.len() {
             if let Ok(n) = cs.send_slice(&payload[sent_off..]) {
-                sent_off += n;
+                if n > 0 {
+                    sent_off += n;
+                    moved = true;
+                }
             }
         }
         if sent_off == payload.len() && !cli_closed && cs.state() == smol_tcp::State::Established {
             cs.close();
             cli_closed = true;
+            moved = true;
         }
         if cs.can_recv() {
             let _ = cs.recv(|data| {
                 cli_recv.extend_from_slice(data);
+                if !data.is_empty() {
+                    moved = true;
+                }
                 (data.len(), ())
             });
         }
@@ -869,7 +879,11 @@ async fn test_tun_smoltcp_full_handshake_transfer_and_cleanup() {
         {
             break;
         }
-        tokio::task::yield_now().await;
+        if moved {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     if let Some(t) = echo_task {
@@ -910,9 +924,11 @@ async fn test_tun_smoltcp_full_handshake_transfer_and_cleanup() {
     let mut v6_sent = false;
     let mut v6_recv = Vec::new();
     let mut v6_task = None;
-    for _ in 0..1000 {
+    for _ in 0..500 {
+        let mut moved = false;
         v6_iface.poll(SmolInstant::now(), &mut v6_dev, &mut v6_sockets);
         while let Some(pkt) = v6_dev.tx_queue.pop_front() {
+            moved = true;
             if let IngestEvent::NewTcp { src, dst, stream } = server_stack.ingest_packet(&pkt) {
                 assert_eq!(src, SocketAddr::new(IpAddr::V6(cli_v6), 51000));
                 assert_eq!(dst, SocketAddr::new(IpAddr::V6(dst_v6), 443));
@@ -927,6 +943,7 @@ async fn test_tun_smoltcp_full_handshake_transfer_and_cleanup() {
         }
         let _ = server_stack.poll_and_pump();
         while let Some(pkt) = server_stack.dev.tx_queue.pop_front() {
+            moved = true;
             v6_dev.rx_queue.push_back(pkt);
         }
         v6_iface.poll(SmolInstant::now(), &mut v6_dev, &mut v6_sockets);
@@ -935,17 +952,25 @@ async fn test_tun_smoltcp_full_handshake_transfer_and_cleanup() {
             let _ = s.send_slice(b"ipv6-anyip-ok");
             s.close();
             v6_sent = true;
+            moved = true;
         }
         if s.can_recv() {
             let _ = s.recv(|d| {
                 v6_recv.extend_from_slice(d);
+                if !d.is_empty() {
+                    moved = true;
+                }
                 (d.len(), ())
             });
         }
         if v6_recv == b"ipv6-anyip-ok" && server_stack.active_tcp_count() == 0 {
             break;
         }
-        tokio::task::yield_now().await;
+        if moved {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
     if let Some(t) = v6_task {
         tokio::time::timeout(Duration::from_secs(2), t)
@@ -1055,6 +1080,7 @@ async fn test_fakeip_anti_ssrf_never_leaks_to_upstream() {
     // Test in RealIP mode too (stale 198.18.x.y must STILL never leak!)
     let cfg = RouterConfig {
         routing_mode: RoutingMode::Global,
+        so_mark: 0,
         upstream: UpstreamConfig {
             primary_socks: socks_addr.to_string(),
             ..UpstreamConfig::default()
@@ -1151,6 +1177,7 @@ async fn test_mixed_inbound_http_absolute_uri_rewrite_and_socks5_errors() {
 
     let cfg = RouterConfig {
         routing_mode: RoutingMode::Direct,
+        so_mark: 0,
         ..RouterConfig::default()
     };
     let rules = Arc::new(RwLock::new(RuleEngine::build(&cfg)));
@@ -1228,7 +1255,10 @@ async fn test_mixed_inbound_http_absolute_uri_rewrite_and_socks5_errors() {
 
 #[tokio::test]
 async fn test_api_endpoints_and_loopback_guard() {
-    let cfg = RouterConfig::default();
+    let cfg = RouterConfig {
+        so_mark: 0,
+        ..RouterConfig::default()
+    };
     let rules = Arc::new(RwLock::new(RuleEngine::build(&cfg)));
     let upstream = UpstreamManager::new(cfg.upstream.clone());
     let u2 = upstream.clone();
