@@ -1,23 +1,38 @@
+use naive_router::api::handle_http_api;
 use naive_router::config::{
     DnsConfig, DnsMode, LanAclConfig, LanAclDefault, LanAclEntry, LanDevicePolicy, RouterConfig,
     RoutingMode, RulesConfig, UpstreamConfig,
 };
-use naive_router::dns::wire::{build_query, parse_question, QTYPE_A, QTYPE_AAAA};
+use naive_router::dns::fakeip::FakeIpPool;
+use naive_router::dns::wire::{
+    build_ip_response, build_query, extract_answer_ips, has_edns0_opt, parse_question, QTYPE_A,
+    QTYPE_AAAA,
+};
 use naive_router::dns::SplitDnsService;
+use naive_router::inbound::mixed::handle_mixed_client;
+use naive_router::inbound::tun::stack::{
+    build_udp_ip_packet, inspect_ip_packet, internet_checksum, IngestEvent, IpPacketInfo,
+    TcpBridgeShared, TunStack, VirtualTcpStream,
+};
+use naive_router::inbound::{
+    relay_tcp, RouterContext, TrafficStats, UdpRelayPool, UpstreamManager,
+};
 use naive_router::router::{Action, RuleEngine};
 use naive_router::sniff::{is_quic_initial, sniff_tcp, SniffResult};
 use naive_router::socks5::TargetAddr;
 use naive_router::uot::{
-    read_uot_packet, read_v2_request, write_uot_packet, UotConn, UOT_V1_MAGIC_HOST,
-    UOT_V2_MAGIC_HOST,
+    encode_v2_request, read_uot_packet, read_v2_request, write_uot_packet, UotConn,
+    MAX_UDP_PAYLOAD, UOT_V1_MAGIC_HOST, UOT_V2_MAGIC_HOST,
 };
 use naive_router::uri::parse_import_text;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, Notify};
 
 /// Spawn a mock SOCKS5 + PixelCatICU/forwardproxy UoT v1/v2 server that forwards UDP to real UDP sockets.
 async fn spawn_mock_naive_uot_server() -> SocketAddr {
@@ -87,9 +102,10 @@ async fn handle_mock_socks_uot(mut stream: TcpStream) -> std::io::Result<()> {
                 }
             }
             udp.send_to(&payload, sa).await?;
-            let (n, peer) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut udp_buf))
-                .await
-                .unwrap()?;
+            let (n, peer) =
+                tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut udp_buf))
+                    .await
+                    .unwrap()?;
             write_uot_packet(&mut stream, is_connect, &TargetAddr::Ip(peer), &udp_buf[..n]).await?;
         }
     }
@@ -153,6 +169,39 @@ async fn test_uot_v2_multiplexed_connected_and_v1() {
     assert_eq!(data3, b"echo:hello-v1");
 }
 
+#[tokio::test]
+async fn test_uot_v2_ipv4_mapped_unmapping_and_bounds() {
+    let mapped_v6 = SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(1, 1, 1, 1).to_ipv6_mapped()),
+        53,
+    );
+    let hdr = encode_v2_request(true, &TargetAddr::Ip(mapped_v6)).unwrap();
+    // Should be encoded as SOCKS_ATYP_IPV4 (0x01), not IPv6 (0x04)
+    assert_eq!(hdr[0], 1);
+    assert_eq!(hdr[1], 0x01);
+    let mut cursor = std::io::Cursor::new(hdr);
+    let (is_conn, decoded) = read_v2_request(&mut cursor).await.unwrap();
+    assert!(is_conn);
+    assert_eq!(
+        decoded,
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53))
+    );
+
+    // Reject empty FQDN
+    assert!(encode_v2_request(true, &TargetAddr::Domain(String::new(), 53)).is_err());
+
+    // Reject oversized UDP payload (> MAX_UDP_PAYLOAD) on both write and read
+    let mut out = Vec::new();
+    let big = vec![0u8; MAX_UDP_PAYLOAD + 1];
+    assert!(write_uot_packet(&mut out, true, &decoded, &big).await.is_err());
+
+    let mut oversized_wire = Vec::new();
+    oversized_wire.extend_from_slice(&((MAX_UDP_PAYLOAD + 1) as u16).to_be_bytes());
+    oversized_wire.extend_from_slice(&big);
+    let mut r = std::io::Cursor::new(oversized_wire);
+    assert!(read_uot_packet(&mut r, true).await.is_err());
+}
+
 #[test]
 fn test_routing_engine_all_6_modes_and_precedence() {
     let dir = std::env::temp_dir().join(format!("naive_router_test_{}", std::process::id()));
@@ -172,43 +221,51 @@ fn test_routing_engine_all_6_modes_and_precedence() {
         "W0F1dG9Qcm94eSAwLjIuOV0KfHxnb29nbGUuY29tCi55b3V0dWJlLmNvbQo=",
     )
     .unwrap();
-    fs::write(dir.join("adblock.txt"), "||doubleclick.net^\n0.0.0.0 ads.bad.com\n").unwrap();
+    // Include cosmetic hiding rules (`##` / `#@#`) that MUST NOT turn into domain blocks!
+    fs::write(
+        dir.join("adblock.txt"),
+        "||doubleclick.net^\n0.0.0.0 ads.bad.com ads2.bad.com\ngithub.com##.sponsored-banner\nexample.org#@#.ad\n",
+    )
+    .unwrap();
     fs::write(dir.join("custom_direct.txt"), "my-direct.org\n1.2.3.4/32\n").unwrap();
     fs::write(dir.join("custom_proxy.txt"), "force-proxy.cn\n114.114.114.8/32\n").unwrap();
     fs::write(dir.join("custom_block.txt"), "blocked.site\n").unwrap();
     fs::write(dir.join("remote_whitelist.txt"), "remote-white.io\n").unwrap();
     fs::write(dir.join("remote_blacklist.txt"), "remote-black.cn\n").unwrap();
 
-    let mut cfg = RouterConfig::default();
-    cfg.rules = RulesConfig {
-        dir: dir.to_string_lossy().into_owned(),
-        ..RulesConfig::default()
-    };
-    cfg.upstream = UpstreamConfig {
-        server_ips: vec!["45.33.32.156".to_string()],
-        server_domains: vec!["vps.example.com".to_string()],
-        ..UpstreamConfig::default()
-    };
-    cfg.lan_acl = LanAclConfig {
-        default_policy: LanAclDefault::Default,
-        rules: vec![
-            LanAclEntry {
-                ip: "192.168.1.50".to_string(),
-                mac: String::new(),
-                policy: LanDevicePolicy::Direct,
-                remark: "TV".to_string(),
-            },
-            LanAclEntry {
-                ip: "192.168.1.60".to_string(),
-                mac: String::new(),
-                policy: LanDevicePolicy::Global,
-                remark: "Workstation".to_string(),
-            },
-        ],
+    let mut cfg = RouterConfig {
+        rules: RulesConfig {
+            dir: dir.to_string_lossy().into_owned(),
+            ..RulesConfig::default()
+        },
+        upstream: UpstreamConfig {
+            server_ips: vec!["45.33.32.156".to_string()],
+            server_domains: vec!["vps.example.com".to_string()],
+            ..UpstreamConfig::default()
+        },
+        lan_acl: LanAclConfig {
+            default_policy: LanAclDefault::Default,
+            rules: vec![
+                LanAclEntry {
+                    ip: "192.168.1.50".to_string(),
+                    mac: String::new(),
+                    policy: LanDevicePolicy::Direct,
+                    remark: "TV".to_string(),
+                },
+                LanAclEntry {
+                    ip: "192.168.1.60".to_string(),
+                    mac: String::new(),
+                    policy: LanDevicePolicy::Global,
+                    remark: "Workstation".to_string(),
+                },
+            ],
+        },
+        ..RouterConfig::default()
     };
 
     let lan_normal = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
     let lan_direct = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+    let lan_direct_v6mapped = Some(IpAddr::V6(Ipv4Addr::new(192, 168, 1, 50).to_ipv6_mapped()));
     let lan_global = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 60)));
 
     // Mode 1: BypassCn (default)
@@ -218,78 +275,195 @@ fn test_routing_engine_all_6_modes_and_precedence() {
     assert_eq!(eng.stats().chinalist_domains, 3);
     assert_eq!(eng.stats().gfwlist_domains, 2);
     // Proxy server anti-loop
-    assert_eq!(eng.decide(lan_global, Some("vps.example.com"), None, false, 443), Action::Direct);
     assert_eq!(
-        eng.decide(lan_global, None, Some(IpAddr::V4(Ipv4Addr::new(45, 33, 32, 156))), false, 443),
+        eng.decide(lan_global, Some("vps.example.com"), None, false, 443),
+        Action::Direct
+    );
+    assert_eq!(
+        eng.decide(
+            lan_global,
+            None,
+            Some(IpAddr::V4(Ipv4Addr::new(45, 33, 32, 156))),
+            false,
+            443
+        ),
         Action::Direct
     );
     // Private IP always direct
     assert_eq!(
-        eng.decide(lan_global, None, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))), false, 80),
+        eng.decide(
+            lan_global,
+            None,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            false,
+            80
+        ),
         Action::Direct
     );
-    // Adblock & Custom block
-    assert_eq!(eng.decide(lan_normal, Some("a.doubleclick.net"), None, false, 443), Action::Block);
-    assert_eq!(eng.decide(lan_normal, Some("blocked.site"), None, false, 443), Action::Block);
-    // Whitelist & Remote whitelist
-    assert_eq!(eng.decide(lan_normal, Some("my-direct.org"), None, false, 443), Action::Direct);
-    assert_eq!(eng.decide(lan_normal, Some("sub.remote-white.io"), None, false, 443), Action::Direct);
-    // Proxy blacklist overrides CN IP
+    // Adblock & Custom block (multi-host line works, cosmetic `##` does NOT block github.com!)
     assert_eq!(
-        eng.decide(lan_normal, Some("force-proxy.cn"), Some(IpAddr::V4(Ipv4Addr::new(114, 114, 114, 8))), false, 443),
+        eng.decide(lan_normal, Some("a.doubleclick.net"), None, false, 443),
+        Action::Block
+    );
+    assert_eq!(
+        eng.decide(lan_normal, Some("ads2.bad.com"), None, false, 443),
+        Action::Block
+    );
+    assert_eq!(
+        eng.decide(lan_normal, Some("github.com"), None, false, 443),
         Action::Proxy
     );
-    assert_eq!(eng.decide(lan_normal, Some("remote-black.cn"), None, false, 443), Action::Proxy);
-    // Normal BypassCn decisions
-    assert_eq!(eng.decide(lan_normal, Some("www.baidu.com"), None, false, 443), Action::Direct);
     assert_eq!(
-        eng.decide(lan_normal, None, Some(IpAddr::V6("2400:3200::1".parse::<Ipv6Addr>().unwrap())), false, 443),
+        eng.decide(lan_normal, Some("blocked.site"), None, false, 443),
+        Action::Block
+    );
+    // Whitelist & Remote whitelist
+    assert_eq!(
+        eng.decide(lan_normal, Some("my-direct.org"), None, false, 443),
         Action::Direct
     );
-    assert_eq!(eng.decide(lan_normal, Some("github.com"), None, false, 443), Action::Proxy);
+    assert_eq!(
+        eng.decide(lan_normal, Some("sub.remote-white.io"), None, false, 443),
+        Action::Direct
+    );
+    // Proxy blacklist overrides CN IP for normal LAN clients
+    assert_eq!(
+        eng.decide(
+            lan_normal,
+            Some("force-proxy.cn"),
+            Some(IpAddr::V4(Ipv4Addr::new(114, 114, 114, 8))),
+            false,
+            443
+        ),
+        Action::Proxy
+    );
+    assert_eq!(
+        eng.decide(lan_normal, Some("remote-black.cn"), None, false, 443),
+        Action::Proxy
+    );
+    // LAN ACL Direct overrides even custom_proxy (and works for IPv4-mapped IPv6!)
+    assert_eq!(
+        eng.decide(lan_direct, Some("force-proxy.cn"), None, false, 443),
+        Action::Direct
+    );
+    assert_eq!(
+        eng.decide(lan_direct_v6mapped, Some("google.com"), None, false, 443),
+        Action::Direct
+    );
+    // Normal BypassCn decisions
+    assert_eq!(
+        eng.decide(lan_normal, Some("www.baidu.com"), None, false, 443),
+        Action::Direct
+    );
+    assert_eq!(
+        eng.decide(
+            lan_normal,
+            None,
+            Some(IpAddr::V6("2400:3200::1".parse::<Ipv6Addr>().unwrap())),
+            false,
+            443
+        ),
+        Action::Direct
+    );
     // UDP 443 QUIC blocked on proxied traffic, UDP 53/3478 allowed
-    assert_eq!(eng.decide(lan_normal, Some("youtube.com"), None, true, 443), Action::Block);
-    assert_eq!(eng.decide(lan_normal, Some("youtube.com"), None, true, 3478), Action::Proxy);
-    // LAN ACL overrides
-    assert_eq!(eng.decide(lan_direct, Some("google.com"), None, false, 443), Action::Direct);
-    assert_eq!(eng.decide(lan_global, Some("www.baidu.com"), None, false, 443), Action::Proxy);
+    assert_eq!(
+        eng.decide(lan_normal, Some("youtube.com"), None, true, 443),
+        Action::Block
+    );
+    assert_eq!(
+        eng.decide(lan_normal, Some("youtube.com"), None, true, 3478),
+        Action::Proxy
+    );
+    // LAN ACL Global
+    assert_eq!(
+        eng.decide(lan_global, Some("www.baidu.com"), None, false, 443),
+        Action::Proxy
+    );
+
+    // WhitelistOnly mode: unlisted device MUST stay Direct even for custom_proxy.txt!
+    let mut cfg_wl = cfg.clone();
+    cfg_wl.lan_acl.default_policy = LanAclDefault::WhitelistOnly;
+    let eng_wl = RuleEngine::build(&cfg_wl);
+    assert_eq!(
+        eng_wl.decide(lan_normal, Some("force-proxy.cn"), None, false, 443),
+        Action::Direct
+    );
+    assert_eq!(
+        eng_wl.decide(lan_global, Some("www.baidu.com"), None, false, 443),
+        Action::Proxy
+    );
 
     // Mode 2: ProxyForeign (GFWList)
     cfg.routing_mode = RoutingMode::ProxyForeign;
     let eng_gfw = RuleEngine::build(&cfg);
-    assert_eq!(eng_gfw.decide(lan_normal, Some("www.google.com"), None, false, 443), Action::Proxy);
-    assert_eq!(eng_gfw.decide(lan_normal, Some("m.youtube.com"), None, false, 443), Action::Proxy);
-    assert_eq!(eng_gfw.decide(lan_normal, Some("example.com"), None, false, 443), Action::Direct);
+    assert_eq!(
+        eng_gfw.decide(lan_normal, Some("www.google.com"), None, false, 443),
+        Action::Proxy
+    );
+    assert_eq!(
+        eng_gfw.decide(lan_normal, Some("m.youtube.com"), None, false, 443),
+        Action::Proxy
+    );
+    assert_eq!(
+        eng_gfw.decide(lan_normal, Some("example.com"), None, false, 443),
+        Action::Direct
+    );
 
     // Mode 3: Global
     cfg.routing_mode = RoutingMode::Global;
     let eng_global = RuleEngine::build(&cfg);
-    assert_eq!(eng_global.decide(lan_normal, Some("www.baidu.com"), None, false, 443), Action::Proxy);
-    // Custom direct still respected even in Global
-    assert_eq!(eng_global.decide(lan_normal, Some("my-direct.org"), None, false, 443), Action::Direct);
+    assert_eq!(
+        eng_global.decide(lan_normal, Some("www.baidu.com"), None, false, 443),
+        Action::Proxy
+    );
+    assert_eq!(
+        eng_global.decide(lan_normal, Some("my-direct.org"), None, false, 443),
+        Action::Direct
+    );
 
     // Mode 4: BypassCnIp
     cfg.routing_mode = RoutingMode::BypassCnIp;
     let eng_ip = RuleEngine::build(&cfg);
     assert_eq!(
-        eng_ip.decide(lan_normal, None, Some(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))), false, 443),
+        eng_ip.decide(
+            lan_normal,
+            None,
+            Some(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))),
+            false,
+            443
+        ),
         Action::Direct
     );
     assert_eq!(
-        eng_ip.decide(lan_normal, None, Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), false, 443),
+        eng_ip.decide(
+            lan_normal,
+            None,
+            Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+            false,
+            443
+        ),
         Action::Proxy
     );
 
     // Mode 5: Custom
     cfg.routing_mode = RoutingMode::Custom;
     let eng_custom = RuleEngine::build(&cfg);
-    assert_eq!(eng_custom.decide(lan_normal, Some("google.com"), None, false, 443), Action::Direct);
-    assert_eq!(eng_custom.decide(lan_normal, Some("force-proxy.cn"), None, false, 443), Action::Proxy);
+    assert_eq!(
+        eng_custom.decide(lan_normal, Some("google.com"), None, false, 443),
+        Action::Direct
+    );
+    assert_eq!(
+        eng_custom.decide(lan_normal, Some("force-proxy.cn"), None, false, 443),
+        Action::Proxy
+    );
 
     // Mode 6: Direct
     cfg.routing_mode = RoutingMode::Direct;
     let eng_direct = RuleEngine::build(&cfg);
-    assert_eq!(eng_direct.decide(lan_normal, Some("google.com"), None, false, 443), Action::Direct);
+    assert_eq!(
+        eng_direct.decide(lan_normal, Some("google.com"), None, false, 443),
+        Action::Direct
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -302,14 +476,19 @@ async fn test_split_dns_adblock_fakeip_and_aaaa_filter() {
     fs::write(dir.join("adblock.txt"), "ads.tracker.test\n").unwrap();
     fs::write(dir.join("chinalist.txt"), "baidu.com\n").unwrap();
 
-    let mut cfg = RouterConfig::default();
-    cfg.rules.dir = dir.to_string_lossy().into_owned();
-    cfg.routing_mode = RoutingMode::BypassCn;
-    cfg.dns = DnsConfig {
-        mode: DnsMode::Fakeip,
-        filter_proxy_aaaa: true,
-        adblock_enabled: true,
-        ..DnsConfig::default()
+    let cfg = RouterConfig {
+        routing_mode: RoutingMode::BypassCn,
+        rules: RulesConfig {
+            dir: dir.to_string_lossy().into_owned(),
+            ..RulesConfig::default()
+        },
+        dns: DnsConfig {
+            mode: DnsMode::Fakeip,
+            filter_proxy_aaaa: true,
+            adblock_enabled: true,
+            ..DnsConfig::default()
+        },
+        ..RouterConfig::default()
     };
 
     let rules = Arc::new(RwLock::new(RuleEngine::build(&cfg)));
@@ -331,12 +510,18 @@ async fn test_split_dns_adblock_fakeip_and_aaaa_filter() {
     assert_eq!(r_aaaa[3] & 0x0f, 0);
     assert_eq!(u16::from_be_bytes([r_aaaa[6], r_aaaa[7]]), 0);
 
-    // 3. Proxied A in FakeIP mode -> 198.18.0.x & reverse lookup works
-    let q_a = build_query(0x3333, "www.google.com", QTYPE_A);
+    // 3. Proxied A in FakeIP mode (with EDNS0 OPT) -> 198.18.0.x, echoes OPT, & reverse lookup works
+    let mut q_a = build_query(0x3333, "www.google.com", QTYPE_A);
+    q_a[11] = 1; // ARCOUNT = 1
+    q_a.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    assert!(has_edns0_opt(&q_a));
     let r_a = dns.handle_query(&q_a).await.unwrap();
-    let parsed_q = parse_question(&r_a).unwrap();
-    assert_eq!(parsed_q.name, "www.google.com");
-    let ips = naive_router::dns::wire::extract_answer_ips(&r_a);
+    assert!(has_edns0_opt(&r_a));
+    // Verify response has QR=1 and parse_question rejects DNS responses as queries
+    assert_ne!(r_a[2] & 0x80, 0);
+    assert!(parse_question(&r_a).is_none());
+    assert!(dns.handle_query(&r_a).await.is_err());
+    let ips = extract_answer_ips(&r_a);
     assert_eq!(ips.len(), 1);
     assert!(dns.is_fake_ip(ips[0]));
     assert_eq!(dns.lookup_domain(ips[0]).as_deref(), Some("www.google.com"));
@@ -344,10 +529,779 @@ async fn test_split_dns_adblock_fakeip_and_aaaa_filter() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn test_dns_wire_malformed_packets_txid_check_and_concurrent_cn_race() {
+    // 1. Self-referential compression loop at offset 12 (0xC00C) -> must reject cleanly
+    let self_loop = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0c, 0x00,
+        0x01, 0x00, 0x01,
+    ];
+    assert!(parse_question(&self_loop).is_none());
+
+    // 2. Mutual 2-node compression cycle (12 -> 14, 14 -> 12) -> must reject cleanly
+    let mutual_loop = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0e, 0xc0,
+        0x0c, 0x00, 0x01, 0x00, 0x01,
+    ];
+    assert!(parse_question(&mutual_loop).is_none());
+
+    // 3. Reserved label type (0x40) -> must reject
+    let bad_label = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, b'a', 0x00,
+        0x00, 0x01, 0x00, 0x01,
+    ];
+    assert!(parse_question(&bad_label).is_none());
+
+    // 4. Truncated name without NUL terminator -> must reject
+    let truncated = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, b'w', b'w',
+        b'w',
+    ];
+    assert!(parse_question(&truncated).is_none());
+
+    // 5. Concurrent CN DNS race + TXID mismatch protection + SERVFAIL non-caching
+    let bad_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bad_addr = bad_dns.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = bad_dns.recv_from(&mut buf).await {
+            if let Some(q) = parse_question(&buf[..n]) {
+                // Send spoofed WRONG TXID first, then never send matching TXID
+                let mut spoof = build_ip_response(
+                    &buf[..n],
+                    &q,
+                    IpAddr::V4(Ipv4Addr::new(6, 6, 6, 6)),
+                    60,
+                );
+                spoof[0] ^= 0xff;
+                let _ = bad_dns.send_to(&spoof, peer).await;
+            }
+        }
+    });
+
+    let good_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let good_addr = good_dns.local_addr().unwrap();
+    let good_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = good_hits.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = good_dns.recv_from(&mut buf).await {
+            let hit = hits_clone.fetch_add(1, Ordering::SeqCst);
+            if let Some(q) = parse_question(&buf[..n]) {
+                if q.name == "flaky.cn" && hit == 0 {
+                    // First query returns SERVFAIL (RCODE=2) -> must NOT be cached!
+                    let mut sf = build_ip_response(
+                        &buf[..n],
+                        &q,
+                        IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114)),
+                        60,
+                    );
+                    sf[3] = (sf[3] & 0xf0) | 2; // RCODE=2 SERVFAIL
+                    sf[7] = 0; // ANCOUNT=0
+                    sf.truncate(q.question_end);
+                    let _ = good_dns.send_to(&sf, peer).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let ok_resp = build_ip_response(
+                        &buf[..n],
+                        &q,
+                        IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114)),
+                        60,
+                    );
+                    let _ = good_dns.send_to(&ok_resp, peer).await;
+                }
+            }
+        }
+    });
+
+    let cfg = RouterConfig {
+        routing_mode: RoutingMode::Direct,
+        dns: DnsConfig {
+            mode: DnsMode::Realip,
+            cn_servers: vec![bad_addr.to_string(), good_addr.to_string()],
+            ..DnsConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    let rules = Arc::new(RwLock::new(RuleEngine::build(&cfg)));
+    let dns = SplitDnsService::new(
+        cfg.dns.clone(),
+        0,
+        rules,
+        Arc::new(|| "127.0.0.1:1080".to_string()),
+    );
+
+    // First query to flaky.cn gets SERVFAIL from good_dns (ignoring spoofed TXID from bad_dns)
+    let q1 = build_query(0x5555, "flaky.cn", QTYPE_A);
+    let r1 = dns.handle_query(&q1).await.unwrap();
+    assert_eq!(r1[3] & 0x0f, 2);
+
+    // Second query MUST hit upstream again (SERVFAIL was not cached) and return real 114.114.114.114
+    let q2 = build_query(0x5556, "flaky.cn", QTYPE_A);
+    let r2 = dns.handle_query(&q2).await.unwrap();
+    assert_eq!(r2[3] & 0x0f, 0);
+    assert_eq!(
+        extract_answer_ips(&r2),
+        vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]
+    );
+    assert!(good_hits.load(Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn test_fakeip_pool_small_cidr_exhaustion_and_eviction() {
+    // Small CIDRs (/29 v4 has 5 usable host slots .2..=.6, /124 v6 has 13 usable slots ::2..=::e)
+    let pool = FakeIpPool::new("198.18.1.0/29", "fc00::/124");
+    assert_eq!(pool.v4_capacity(), 5);
+    assert_eq!(pool.v6_capacity(), 13);
+
+    for i in 0..50 {
+        let dom = format!("d{i}.example.com");
+        let ip4 = pool.allocate_v4(&dom);
+        assert!(
+            pool.is_fake_ip(IpAddr::V4(ip4)),
+            "allocated {ip4} overflowed 198.18.1.0/29!"
+        );
+        assert_ne!(ip4, Ipv4Addr::new(198, 18, 1, 0));
+        assert_ne!(ip4, Ipv4Addr::new(198, 18, 1, 1));
+        assert_ne!(ip4, Ipv4Addr::new(198, 18, 1, 7)); // broadcast
+        assert_eq!(pool.lookup(IpAddr::V4(ip4)).as_deref(), Some(dom.as_str()));
+
+        let ip6 = pool.allocate_v6(&dom);
+        assert!(
+            pool.is_fake_ip(IpAddr::V6(ip6)),
+            "allocated {ip6} overflowed fc00::/124!"
+        );
+        assert_eq!(pool.lookup(IpAddr::V6(ip6)).as_deref(), Some(dom.as_str()));
+    }
+
+    // Oldest domain d0 was evicted and re-allocating it gives a fresh in-range IP
+    let new_ip4 = pool.allocate_v4("d0.example.com");
+    assert!(pool.is_fake_ip(IpAddr::V4(new_ip4)));
+    assert_eq!(
+        pool.lookup(IpAddr::V4(new_ip4)).as_deref(),
+        Some("d0.example.com")
+    );
+}
+
+#[tokio::test]
+async fn test_tun_virtual_tcp_backpressure_and_half_close() {
+    // Small 2048-byte buffer with 64 KiB transfer proves poll_write returns Poll::Pending
+    // + waker registration instead of Ok(0)/WriteZero (both split and copy_bidirectional)!
+    let shared = Arc::new(Mutex::new(TcpBridgeShared::new(2048)));
+    let notify = Arc::new(Notify::new());
+    let mut vstream = VirtualTcpStream::new(shared.clone(), notify.clone());
+
+    let payload: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+    let expected = payload.clone();
+
+    // Background driver simulating smoltcp draining from_app into a buffer and feeding to_app
+    let drv_shared = shared.clone();
+    let drv_notify = notify.clone();
+    let driver = tokio::spawn(async move {
+        let mut received = Vec::with_capacity(65536);
+        let mut echo_offset = 0usize;
+        let mut finished_read = false;
+
+        while !finished_read || echo_offset < received.len() {
+            let (rw, ww) = {
+                let mut st = drv_shared.lock().unwrap();
+                let mut rw = None;
+                let mut ww = None;
+                if !st.from_app.is_empty() {
+                    let drained: Vec<u8> = st.from_app.drain(..).collect();
+                    received.extend_from_slice(&drained);
+                    ww = st.app_write_waker.take();
+                }
+                if st.from_app_shutdown && st.from_app.is_empty() {
+                    finished_read = true;
+                }
+                // Echo back into to_app respecting max_buf
+                if echo_offset < received.len() {
+                    let avail = st.max_buf.saturating_sub(st.to_app.len());
+                    if avail > 0 {
+                        let take = (received.len() - echo_offset).min(avail);
+                        st.to_app
+                            .extend(&received[echo_offset..echo_offset + take]);
+                        echo_offset += take;
+                        rw = rw.or_else(|| st.app_read_waker.take());
+                    }
+                }
+                if finished_read && echo_offset == received.len() && !st.to_app_eof {
+                    st.to_app_eof = true;
+                    rw = rw.or_else(|| st.app_read_waker.take());
+                }
+                (rw, ww)
+            };
+            if let Some(w) = ww {
+                w.wake();
+            }
+            if let Some(w) = rw {
+                w.wake();
+            }
+            if !finished_read || echo_offset < received.len() {
+                let _ = tokio::time::timeout(Duration::from_millis(5), drv_notify.notified()).await;
+            }
+        }
+        received
+    });
+
+    // Exercise tokio::io::copy_bidirectional directly (the exact relay_tcp code path!)
+    let (client_side, mut remote_side) = tokio::io::duplex(2048);
+    let relay = tokio::spawn(async move {
+        tokio::io::copy_bidirectional(&mut vstream, &mut remote_side)
+            .await
+            .unwrap()
+    });
+
+    let (mut cr, mut cw) = tokio::io::split(client_side);
+    let write_task = tokio::spawn(async move {
+        cw.write_all(&payload).await.unwrap();
+        cw.shutdown().await.unwrap();
+    });
+
+    let mut echoed = Vec::new();
+    cr.read_to_end(&mut echoed).await.unwrap();
+    write_task.await.unwrap();
+    let (tx, rx) = relay.await.unwrap();
+    let driver_got = driver.await.unwrap();
+
+    assert_eq!(tx as usize, expected.len());
+    assert_eq!(rx as usize, expected.len());
+    assert_eq!(driver_got, expected);
+    assert_eq!(echoed, expected);
+}
+
+#[tokio::test]
+async fn test_tun_smoltcp_full_handshake_transfer_and_cleanup() {
+    use naive_router::inbound::tun::stack::TunBridgeDevice;
+    use smoltcp::iface::{Config, Interface, SocketSet};
+    use smoltcp::socket::tcp as smol_tcp;
+    use smoltcp::time::Instant as SmolInstant;
+    use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+
+    let mut server_stack =
+        TunStack::new(1500, "172.19.0.1/30", "fdfe:dcba:9876::1/126", 4096, true);
+
+    // Client-side smoltcp interface representing LAN client 192.168.1.50 dialing 93.184.216.34:443
+    let mut cli_dev = TunBridgeDevice::new(1500);
+    let mut cli_cfg = Config::new(HardwareAddress::Ip);
+    cli_cfg.random_seed = 0x1234_5678;
+    let mut cli_iface = Interface::new(cli_cfg, &mut cli_dev, SmolInstant::now());
+    cli_iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::v4(192, 168, 1, 50), 24));
+    });
+    let _ = cli_iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(192, 168, 1, 1));
+
+    let mut cli_sockets = SocketSet::new(vec![]);
+    let cli_sock = smol_tcp::Socket::new(
+        smol_tcp::SocketBuffer::new(vec![0u8; 8192]),
+        smol_tcp::SocketBuffer::new(vec![0u8; 8192]),
+    );
+    let cli_handle = cli_sockets.add(cli_sock);
+    let cx = cli_iface.context();
+    cli_sockets
+        .get_mut::<smol_tcp::Socket>(cli_handle)
+        .connect(cx, (IpAddress::v4(93, 184, 216, 34), 443), 49152)
+        .unwrap();
+
+    let payload: Vec<u8> = (0..24576).map(|i| (i % 199) as u8).collect();
+    let mut sent_off = 0usize;
+    let mut cli_closed = false;
+    let mut cli_recv = Vec::with_capacity(payload.len());
+    let mut echo_task = None;
+
+    for _ in 0..4000 {
+        let now = SmolInstant::now();
+        cli_iface.poll(now, &mut cli_dev, &mut cli_sockets);
+
+        // Deliver client -> server TUN packets
+        while let Some(pkt) = cli_dev.tx_queue.pop_front() {
+            if let IngestEvent::NewTcp { src, dst, stream } = server_stack.ingest_packet(&pkt) {
+                assert_eq!(src, "192.168.1.50:49152".parse::<SocketAddr>().unwrap());
+                assert_eq!(dst, "93.184.216.34:443".parse::<SocketAddr>().unwrap());
+                // Echo server over VirtualTcpStream via copy_bidirectional + duplex echo peer
+                let (mut app_r, mut app_w) = tokio::io::split(stream);
+                echo_task = Some(tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let n = app_r.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        app_w.write_all(&buf[..n]).await.unwrap();
+                    }
+                    app_w.shutdown().await.unwrap();
+                }));
+            }
+        }
+
+        let _ = server_stack.poll_and_pump();
+
+        // Deliver server -> client TUN packets
+        while let Some(pkt) = server_stack.dev.tx_queue.pop_front() {
+            cli_dev.rx_queue.push_back(pkt);
+        }
+
+        cli_iface.poll(SmolInstant::now(), &mut cli_dev, &mut cli_sockets);
+
+        let cs = cli_sockets.get_mut::<smol_tcp::Socket>(cli_handle);
+        if cs.can_send() && sent_off < payload.len() {
+            if let Ok(n) = cs.send_slice(&payload[sent_off..]) {
+                sent_off += n;
+            }
+        }
+        if sent_off == payload.len() && !cli_closed && cs.state() == smol_tcp::State::Established {
+            cs.close();
+            cli_closed = true;
+        }
+        if cs.can_recv() {
+            let _ = cs.recv(|data| {
+                cli_recv.extend_from_slice(data);
+                (data.len(), ())
+            });
+        }
+
+        if cli_recv.len() == payload.len()
+            && server_stack.active_tcp_count() == 0
+            && server_stack.active_tuple_count() == 0
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    if let Some(t) = echo_task {
+        tokio::time::timeout(Duration::from_secs(2), t)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(cli_recv, payload);
+    assert_eq!(server_stack.active_tcp_count(), 0);
+    assert_eq!(server_stack.active_tuple_count(), 0);
+
+    // Also verify IPv6 AnyIP TCP handshake + echo through TunStack
+    let mut v6_dev = TunBridgeDevice::new(1500);
+    let mut v6_cfg = Config::new(HardwareAddress::Ip);
+    v6_cfg.random_seed = 0x8765_4321;
+    let mut v6_iface = Interface::new(v6_cfg, &mut v6_dev, SmolInstant::now());
+    let cli_v6: Ipv6Addr = "fd00::50".parse().unwrap();
+    let gw_v6: Ipv6Addr = "fd00::1".parse().unwrap();
+    let dst_v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+    v6_iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(cli_v6), 64));
+    });
+    let _ = v6_iface.routes_mut().add_default_ipv6_route(gw_v6);
+
+    let mut v6_sockets = SocketSet::new(vec![]);
+    let v6_sock = smol_tcp::Socket::new(
+        smol_tcp::SocketBuffer::new(vec![0u8; 4096]),
+        smol_tcp::SocketBuffer::new(vec![0u8; 4096]),
+    );
+    let v6_handle = v6_sockets.add(v6_sock);
+    let v6_cx = v6_iface.context();
+    v6_sockets
+        .get_mut::<smol_tcp::Socket>(v6_handle)
+        .connect(v6_cx, (IpAddress::Ipv6(dst_v6), 443), 51000)
+        .unwrap();
+
+    let mut v6_sent = false;
+    let mut v6_recv = Vec::new();
+    let mut v6_task = None;
+    for _ in 0..1000 {
+        v6_iface.poll(SmolInstant::now(), &mut v6_dev, &mut v6_sockets);
+        while let Some(pkt) = v6_dev.tx_queue.pop_front() {
+            if let IngestEvent::NewTcp { src, dst, stream } = server_stack.ingest_packet(&pkt) {
+                assert_eq!(src, SocketAddr::new(IpAddr::V6(cli_v6), 51000));
+                assert_eq!(dst, SocketAddr::new(IpAddr::V6(dst_v6), 443));
+                let (mut r, mut w) = tokio::io::split(stream);
+                v6_task = Some(tokio::spawn(async move {
+                    let mut b = [0u8; 256];
+                    let n = r.read(&mut b).await.unwrap();
+                    w.write_all(&b[..n]).await.unwrap();
+                    w.shutdown().await.unwrap();
+                }));
+            }
+        }
+        let _ = server_stack.poll_and_pump();
+        while let Some(pkt) = server_stack.dev.tx_queue.pop_front() {
+            v6_dev.rx_queue.push_back(pkt);
+        }
+        v6_iface.poll(SmolInstant::now(), &mut v6_dev, &mut v6_sockets);
+        let s = v6_sockets.get_mut::<smol_tcp::Socket>(v6_handle);
+        if s.can_send() && !v6_sent {
+            let _ = s.send_slice(b"ipv6-anyip-ok");
+            s.close();
+            v6_sent = true;
+        }
+        if s.can_recv() {
+            let _ = s.recv(|d| {
+                v6_recv.extend_from_slice(d);
+                (d.len(), ())
+            });
+        }
+        if v6_recv == b"ipv6-anyip-ok" && server_stack.active_tcp_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    if let Some(t) = v6_task {
+        tokio::time::timeout(Duration::from_secs(2), t)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(v6_recv, b"ipv6-anyip-ok");
+    assert_eq!(server_stack.active_tcp_count(), 0);
+}
+
+#[test]
+fn test_tun_packet_inspection_and_udp_checksums() {
+    // 1. IPv4 UDP packet round-trip + checksum validation + trailing padding truncation
+    let src4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+    let dst4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 51234);
+    let mut pkt4 = build_udp_ip_packet(src4, dst4, b"dns-reply").unwrap();
+    // IPv4 header checksum verification: computing internet_checksum over valid header gives 0
+    assert_eq!(internet_checksum(&pkt4[..20]), 0);
+    assert_ne!(&pkt4[26..28], &[0, 0]);
+    // Append trailing padding beyond IPv4 total_len
+    pkt4.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+    assert_eq!(
+        inspect_ip_packet(&pkt4),
+        Some(IpPacketInfo::Udp {
+            src: src4,
+            dst: dst4,
+            payload: b"dns-reply",
+        })
+    );
+
+    // 2. Fragmented IPv4 packet (MF bit set) MUST be rejected
+    let mut frag4 = build_udp_ip_packet(src4, dst4, b"frag").unwrap();
+    frag4[6] = 0x20; // MF=1
+    assert_eq!(inspect_ip_packet(&frag4), None);
+
+    // 3. IPv6 UDP packet round-trip + Hop-by-Hop extension header walking
+    let src6 = SocketAddr::new(IpAddr::V6("2606:4700:4700::1111".parse().unwrap()), 53);
+    let dst6 = SocketAddr::new(IpAddr::V6("fd00::10".parse().unwrap()), 55555);
+    let pkt6 = build_udp_ip_packet(src6, dst6, b"v6-reply").unwrap();
+    assert_ne!(&pkt6[46..48], &[0, 0]);
+    assert_eq!(
+        inspect_ip_packet(&pkt6),
+        Some(IpPacketInfo::Udp {
+            src: src6,
+            dst: dst6,
+            payload: b"v6-reply",
+        })
+    );
+
+    // Insert 8-byte Hop-by-Hop extension header before UDP
+    let mut ext6 = Vec::new();
+    ext6.extend_from_slice(&pkt6[..40]);
+    let new_plen = (u16::from_be_bytes([pkt6[4], pkt6[5]]) + 8).to_be_bytes();
+    ext6[4..6].copy_from_slice(&new_plen);
+    ext6[6] = 0; // Hop-by-Hop
+    ext6.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0]); // next_hdr=UDP(17), len=(0+1)*8=8
+    ext6.extend_from_slice(&pkt6[40..]);
+    assert_eq!(
+        inspect_ip_packet(&ext6),
+        Some(IpPacketInfo::Udp {
+            src: src6,
+            dst: dst6,
+            payload: b"v6-reply",
+        })
+    );
+
+    // 4. IPv4-mapped IPv6 unmaps automatically when building IPv4 UDP reply
+    let mapped_src = SocketAddr::new(IpAddr::V6(Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped()), 53);
+    let unmapped_pkt = build_udp_ip_packet(mapped_src, dst4, b"ok").unwrap();
+    assert_eq!(unmapped_pkt[0] >> 4, 4);
+
+    // 5. Bad-checksum TCP SYN does not leak a smoltcp socket in TunStack
+    let mut stack = TunStack::new(1500, "172.19.0.1/30", "fdfe:dcba:9876::1/126", 16384, true);
+    let mut bad_syn = vec![0u8; 40];
+    bad_syn[0] = 0x45;
+    bad_syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+    bad_syn[8] = 64;
+    bad_syn[9] = 6; // TCP
+    bad_syn[12..16].copy_from_slice(&[192, 168, 1, 10]);
+    bad_syn[16..20].copy_from_slice(&[93, 184, 216, 34]);
+    let ip_ck = internet_checksum(&bad_syn[..20]);
+    bad_syn[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+    bad_syn[20..22].copy_from_slice(&50000u16.to_be_bytes());
+    bad_syn[22..24].copy_from_slice(&443u16.to_be_bytes());
+    bad_syn[32] = 0x50; // data offset = 20
+    bad_syn[33] = 0x02; // SYN
+    bad_syn[36..38].copy_from_slice(&[0xde, 0xad]); // deliberately bad TCP checksum
+    assert!(matches!(stack.ingest_packet(&bad_syn), IngestEvent::None));
+    assert_eq!(stack.active_tcp_count(), 0);
+    assert_eq!(stack.active_tuple_count(), 0);
+}
+
+#[tokio::test]
+async fn test_fakeip_anti_ssrf_never_leaks_to_upstream() {
+    // Mock SOCKS5 server that counts ANY connection attempt (must stay 0 for 198.18.x.y!)
+    let leak_count = Arc::new(AtomicUsize::new(0));
+    let leak_clone = leak_count.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            leak_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Test in RealIP mode too (stale 198.18.x.y must STILL never leak!)
+    let cfg = RouterConfig {
+        routing_mode: RoutingMode::Global,
+        upstream: UpstreamConfig {
+            primary_socks: socks_addr.to_string(),
+            ..UpstreamConfig::default()
+        },
+        dns: DnsConfig {
+            mode: DnsMode::Realip,
+            ..DnsConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    let rules = Arc::new(RwLock::new(RuleEngine::build(&cfg)));
+    let upstream = UpstreamManager::new(cfg.upstream.clone());
+    let u2 = upstream.clone();
+    let dns = SplitDnsService::new(
+        cfg.dns.clone(),
+        0,
+        rules.clone(),
+        Arc::new(move || u2.active_socks()),
+    );
+    let ctx = Arc::new(RouterContext {
+        cfg,
+        rules,
+        dns,
+        upstream,
+        stats: Arc::new(TrafficStats::default()),
+    });
+
+    // 1. TCP to raw 198.18.0.55 with HTTP Host: 198.18.0.55 -> must drop, ZERO upstream dials!
+    let (mut cli, srv) = tokio::io::duplex(1024);
+    cli.write_all(b"GET / HTTP/1.1\r\nHost: 198.18.0.55\r\n\r\n")
+        .await
+        .unwrap();
+    drop(cli);
+    let _ = relay_tcp(
+        ctx.clone(),
+        Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 55)), 80)),
+        srv,
+        Vec::new(),
+    )
+    .await;
+
+    // 2. TCP with domain literal "198.18.0.55" (e.g. SOCKS5 ATYP=0x03) -> must drop!
+    let (_cli2, srv2) = tokio::io::duplex(1024);
+    let _ = relay_tcp(
+        ctx.clone(),
+        Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+        TargetAddr::Domain("198.18.0.55".to_string(), 443),
+        srv2,
+        Vec::new(),
+    )
+    .await;
+
+    // 3. UDP to 198.18.0.55:53 -> must drop, ZERO UoT dials!
+    let (reply_tx, _reply_rx) = mpsc::channel(16);
+    let udp_pool = UdpRelayPool::new(ctx.clone(), reply_tx);
+    udp_pool
+        .handle_packet(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 50000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 55)), 53),
+            b"fakeip-udp".to_vec(),
+        )
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        leak_count.load(Ordering::SeqCst),
+        0,
+        "198.18.0.0/15 leaked to upstream proxy!"
+    );
+}
+
+#[tokio::test]
+async fn test_mixed_inbound_http_absolute_uri_rewrite_and_socks5_errors() {
+    // Spawn mock origin HTTP server that echoes back the raw request line + headers it received
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = origin.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let body = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let cfg = RouterConfig {
+        routing_mode: RoutingMode::Direct,
+        ..RouterConfig::default()
+    };
+    let rules = Arc::new(RwLock::new(RuleEngine::build(&cfg)));
+    let upstream = UpstreamManager::new(cfg.upstream.clone());
+    let u2 = upstream.clone();
+    let dns = SplitDnsService::new(
+        cfg.dns.clone(),
+        0,
+        rules.clone(),
+        Arc::new(move || u2.active_socks()),
+    );
+    let ctx = Arc::new(RouterContext {
+        cfg,
+        rules,
+        dns,
+        upstream,
+        stats: Arc::new(TrafficStats::default()),
+    });
+
+    // Helper: connect a TcpStream pair via ephemeral listener to exercise handle_mixed_client
+    let mixed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mixed_addr = mixed.local_addr().unwrap();
+    let ctx_m = ctx.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, peer)) = mixed.accept().await {
+            let c = ctx_m.clone();
+            tokio::spawn(async move {
+                let _ = handle_mixed_client(c, stream, peer.ip()).await;
+            });
+        }
+    });
+
+    // 1. Plain HTTP absolute-form request -> rewritten to origin-form, Proxy-Connection stripped!
+    let mut cli = TcpStream::connect(mixed_addr).await.unwrap();
+    let req = format!(
+        "GET http://{origin_addr}/test/path?k=v HTTP/1.1\r\n\
+         Host: {origin_addr}\r\n\
+         Proxy-Connection: keep-alive\r\n\
+         X-Test: 1\r\n\r\n"
+    );
+    cli.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    cli.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.contains("GET /test/path?k=v HTTP/1.1\r\n"), "got: {resp}");
+    assert!(!resp.to_ascii_lowercase().contains("proxy-connection"), "got: {resp}");
+    assert!(resp.contains("X-Test: 1\r\n"));
+
+    // 2. SOCKS5 unsupported auth method -> [0x05, 0xFF]
+    let mut s_cli = TcpStream::connect(mixed_addr).await.unwrap();
+    s_cli.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+    let mut reply = [0u8; 2];
+    s_cli.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0x05, 0xff]);
+
+    // 3. SOCKS5 unsupported command (BIND=0x02) -> reply code 0x07
+    let mut s_cli2 = TcpStream::connect(mixed_addr).await.unwrap();
+    s_cli2.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    s_cli2.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0x05, 0x00]);
+    s_cli2
+        .write_all(&[0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+        .await
+        .unwrap();
+    let mut cmd_rep = [0u8; 10];
+    s_cli2.read_exact(&mut cmd_rep).await.unwrap();
+    assert_eq!(cmd_rep[1], 0x07);
+
+    // 4. Malformed HTTP request (no Host and relative URI) -> 400 Bad Request
+    let mut h_bad = TcpStream::connect(mixed_addr).await.unwrap();
+    h_bad.write_all(b"GET /no-host HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut bad_resp = String::new();
+    h_bad.read_to_string(&mut bad_resp).await.unwrap();
+    assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request"));
+}
+
+#[tokio::test]
+async fn test_api_endpoints_and_loopback_guard() {
+    let cfg = RouterConfig::default();
+    let rules = Arc::new(RwLock::new(RuleEngine::build(&cfg)));
+    let upstream = UpstreamManager::new(cfg.upstream.clone());
+    let u2 = upstream.clone();
+    let dns = SplitDnsService::new(
+        cfg.dns.clone(),
+        0,
+        rules.clone(),
+        Arc::new(move || u2.active_socks()),
+    );
+    let ctx = Arc::new(RouterContext {
+        cfg,
+        rules,
+        dns,
+        upstream,
+        stats: Arc::new(TrafficStats::default()),
+    });
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let ctx_a = ctx.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = api_listener.accept().await {
+            let c = ctx_a.clone();
+            tokio::spawn(async move {
+                let _ = handle_http_api(c, stream).await;
+            });
+        }
+    });
+
+    // 1. GET /status
+    let mut c1 = TcpStream::connect(api_addr).await.unwrap();
+    c1.write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out1 = String::new();
+    c1.read_to_string(&mut out1).await.unwrap();
+    assert!(out1.starts_with("HTTP/1.1 200 OK"));
+    assert!(out1.contains("Cache-Control: no-store"));
+    assert!(out1.contains("\"version\""));
+
+    // 2. GET /test-socks?addr=8.8.8.8:1080 -> MUST reject non-loopback with 400!
+    let mut c2 = TcpStream::connect(api_addr).await.unwrap();
+    c2.write_all(b"GET /test-socks?addr=8.8.8.8:1080 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out2 = String::new();
+    c2.read_to_string(&mut out2).await.unwrap();
+    assert!(out2.starts_with("HTTP/1.1 400 Bad Request"), "got: {out2}");
+
+    // 3. POST /reload -> 200 OK
+    let mut c3 = TcpStream::connect(api_addr).await.unwrap();
+    c3.write_all(b"POST /reload HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out3 = String::new();
+    c3.read_to_string(&mut out3).await.unwrap();
+    assert!(out3.starts_with("HTTP/1.1 200 OK"));
+    assert!(out3.contains("\"ok\":true"));
+
+    // 4. Unknown route -> 404
+    let mut c4 = TcpStream::connect(api_addr).await.unwrap();
+    c4.write_all(b"GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out4 = String::new();
+    c4.read_to_string(&mut out4).await.unwrap();
+    assert!(out4.starts_with("HTTP/1.1 404 Not Found"));
+}
+
 #[test]
 fn test_uri_and_json_import_parser() {
     let text = r#"
-naive+https://user%401:p%3Ass%2F@proxy.example.com:8443?padding=1&uot=2#HK-UoT
+naive+https://user%401:p%3Ass%2F@proxy.example.com:8443?padding=1&uot=2#HK-UoT Node
 naive+quic://alice:secret@[2001:db8::1]:443?padding=0&uot=1#IPv6-QUIC
 "#;
     let nodes = parse_import_text(text);
@@ -359,14 +1313,14 @@ naive+quic://alice:secret@[2001:db8::1]:443?padding=0&uot=1#IPv6-QUIC
     assert_eq!(nodes[0].port, 8443);
     assert!(nodes[0].padding);
     assert_eq!(nodes[0].uot_version, 2);
-    assert_eq!(nodes[0].remark, "HK-UoT");
+    assert_eq!(nodes[0].remark, "HK-UoT Node");
 
     assert_eq!(nodes[1].protocol, "quic");
     assert_eq!(nodes[1].server, "2001:db8::1");
     assert!(!nodes[1].padding);
     assert_eq!(nodes[1].uot_version, 1);
 
-    // PixelCatICU/forwardproxy JSON export format
+    // PixelCatICU/forwardproxy JSON export format (respecting padding: false)
     let json = r#"{
       "type": "naive",
       "tag": "naive-uot-out",
@@ -375,6 +1329,7 @@ naive+quic://alice:secret@[2001:db8::1]:443?padding=0&uot=1#IPv6-QUIC
       "username": "cat",
       "password": "secret!",
       "quic": false,
+      "padding": false,
       "udp_over_tcp": { "enabled": true, "version": 2 }
     }"#;
     let jnodes = parse_import_text(json);
@@ -382,10 +1337,11 @@ naive+quic://alice:secret@[2001:db8::1]:443?padding=0&uot=1#IPv6-QUIC
     assert_eq!(jnodes[0].server, "vps.pixelcat.icu");
     assert_eq!(jnodes[0].uot_version, 2);
     assert_eq!(jnodes[0].remark, "naive-uot-out");
+    assert!(!jnodes[0].padding);
 }
 
 #[test]
-fn test_sniff_tls_http_and_quic() {
+fn test_sniff_tls_http_and_quic_and_config_validation() {
     // Build minimal valid TLS 1.2 ClientHello with SNI "api.openai.com"
     let host = b"api.openai.com";
     let mut sni_ext = Vec::new();
@@ -406,18 +1362,44 @@ fn test_sniff_tls_http_and_quic() {
     ch.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
     ch.extend_from_slice(&sni_ext);
 
-    let mut hs = vec![0x01, 0x00, ((ch.len() >> 8) & 0xff) as u8, (ch.len() & 0xff) as u8];
+    let mut hs = vec![
+        0x01,
+        0x00,
+        ((ch.len() >> 8) & 0xff) as u8,
+        (ch.len() & 0xff) as u8,
+    ];
     hs.extend_from_slice(&ch);
 
     let mut rec = vec![0x16, 0x03, 0x01];
     rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
     rec.extend_from_slice(&hs);
 
-    assert_eq!(sniff_tcp(&rec), Some(SniffResult::TlsSni("api.openai.com".to_string())));
+    assert_eq!(
+        sniff_tcp(&rec),
+        Some(SniffResult::TlsSni("api.openai.com".to_string()))
+    );
 
-    let http = b"GET / HTTP/1.1\r\nHost: GitHub.com:80\r\nUser-Agent: curl\r\n\r\n";
-    assert_eq!(sniff_tcp(http), Some(SniffResult::HttpHost("github.com".to_string())));
+    // HTTP POST with non-UTF-8 binary body after headers still sniffs Host cleanly!
+    let mut http_bin = b"POST /upload HTTP/1.1\r\nHost: GitHub.com:80\r\n\r\n".to_vec();
+    http_bin.extend_from_slice(&[0xff, 0xfe, 0x00, 0x80]);
+    assert_eq!(
+        sniff_tcp(&http_bin),
+        Some(SniffResult::HttpHost("github.com".to_string()))
+    );
+
+    // IP literal in Host header MUST NOT be returned as a sniffed domain (FakeIP protection!)
+    let http_ip = b"GET / HTTP/1.1\r\nHost: 198.18.0.5:80\r\n\r\n";
+    assert_eq!(sniff_tcp(http_ip), None);
 
     let quic_v1 = [0xc3u8, 0x00, 0x00, 0x00, 0x01, 0x08, 1, 2, 3, 4, 5, 6, 7, 8];
     assert!(is_quic_initial(&quic_v1));
+
+    // Config validation checks
+    let mut bad_cfg = RouterConfig::default();
+    bad_cfg.tun.name = "this_tun_name_is_far_too_long".to_string();
+    assert!(bad_cfg.validate().is_err());
+
+    let mut bad_cfg2 = RouterConfig::default();
+    bad_cfg2.upstream.probe_host = "example.com\r\nX-Inject: 1".to_string();
+    assert!(bad_cfg2.validate().is_err());
 }

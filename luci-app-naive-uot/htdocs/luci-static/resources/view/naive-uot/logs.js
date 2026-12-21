@@ -6,34 +6,63 @@
 
 return view.extend({
 	load: function() {
-		return naiveRpc.logs('router');
+		return naiveRpc.logs('router').catch(function() {
+			return { log: '' };
+		});
 	},
 
 	render: function(initial) {
+		var self = this;
 		var currentSrc = 'router';
+		var tabBtns = {};
+		var pollFn;
 		var pre = E('pre', {
 			'style': 'min-height:360px;max-height:600px;overflow:auto;background:#111;color:#e6e6e6;padding:12px;border-radius:6px;font-size:12px;line-height:1.45;'
 		}, (initial && initial.log) || _('暂无日志'));
 
-		var fetchLog = function() {
-			return naiveRpc.logs(currentSrc).then(function(res) {
-				if (res && typeof res.log === 'string') {
-					pre.textContent = res.log || _('暂无日志');
-					pre.scrollTop = pre.scrollHeight;
-				}
+		var updateTabStyles = function() {
+			Object.keys(tabBtns).forEach(function(k) {
+				var active = (k === currentSrc);
+				tabBtns[k].className = 'btn ' + (active ? 'cbi-button-action' : 'cbi-button-neutral');
+				tabBtns[k].style.fontWeight = active ? '700' : '';
 			});
 		};
 
-		poll.add(fetchLog, 3);
+		var fetchLog = function(forceScroll) {
+			if (!pre.isConnected) {
+				poll.remove(pollFn);
+				return;
+			}
+			var reqSrc = currentSrc;
+			return naiveRpc.logs(reqSrc).then(function(res) {
+				if (reqSrc !== currentSrc) return;
+				if (res && typeof res.log === 'string') {
+					var nearBottom = forceScroll || (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 40;
+					pre.textContent = res.log || _('暂无日志');
+					if (nearBottom) {
+						pre.scrollTop = pre.scrollHeight;
+					}
+				}
+			}).catch(function() {});
+		};
+
+		pollFn = function() {
+			return fetchLog(false);
+		};
+		poll.add(pollFn, 3);
 
 		var mkTab = function(src, label) {
-			return E('button', {
-				'class': 'btn cbi-button-neutral',
+			var btn = E('button', {
+				'class': 'btn ' + (src === currentSrc ? 'cbi-button-action' : 'cbi-button-neutral'),
+				'style': src === currentSrc ? 'font-weight:700;' : '',
 				'click': function() {
 					currentSrc = src;
-					fetchLog();
+					updateTabStyles();
+					fetchLog(true);
 				}
 			}, label);
+			tabBtns[src] = btn;
+			return btn;
 		};
 
 		return E('div', { 'class': 'cbi-map' }, [
@@ -44,12 +73,18 @@ return view.extend({
 				mkTab('update', _('自动更新日志')),
 				E('button', {
 					'class': 'btn cbi-button-negative',
-					'click': function() {
-						return naiveRpc.logs('clear').then(function() {
+					'click': ui.createHandlerFn(self, function() {
+						return naiveRpc.clearLogs().then(function(r) {
+							if (r && r.ok === false) {
+								ui.addNotification(null, E('p', _('清空日志失败：') + (r.error || '')), 'warning');
+								return;
+							}
 							ui.addNotification(null, E('p', _('日志文件已清空。')), 'info');
-							fetchLog();
+							return fetchLog(true);
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', _('清空日志失败：') + naiveRpc.errorMessage(err)), 'error');
 						});
-					}
+					})
 				}, _('清空日志'))
 			]),
 			pre

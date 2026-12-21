@@ -1,18 +1,23 @@
 'use strict';
 'require view';
+'require dom';
 'require poll';
 'require ui';
 'require naive-uot.rpc as naiveRpc';
 
 return view.extend({
 	load: function() {
-		return naiveRpc.status();
+		return naiveRpc.status().catch(function() {
+			return {};
+		});
 	},
 
 	renderStatusNodes: function(st) {
 		var api = st.router_api || {};
 		var rules = api.rules || {};
 		var up = api.upstream || {};
+		var dnsMode = api.dns_mode || st.dns_mode || 'realip';
+		var uotVer = (api.uot_version !== undefined) ? api.uot_version : st.uot_version;
 
 		var badge = function(ok, yesText, noText) {
 			return E('span', {
@@ -44,9 +49,9 @@ return view.extend({
 				E('div', { 'class': 'td left' }, _('透明代理 / 分流 / DNS')),
 				E('div', { 'class': 'td left' },
 					(st.proxy_mode || 'tun').toUpperCase() + '  |  ' +
-					(naiveRpc.modeLabels[st.routing_mode] || st.routing_mode) + '  |  ' +
-					'DNS: ' + ((api.dns_mode || 'realip') === 'fakeip' ? 'FakeIP' : 'Real-IP') + '  |  ' +
-					'UoT: ' + (api.uot_version ? ('v' + api.uot_version) : _('关闭')))
+					(naiveRpc.modeLabels[st.routing_mode] || st.routing_mode || 'bypass-cn') + '  |  ' +
+					'DNS: ' + (dnsMode === 'fakeip' ? 'FakeIP' : 'Real-IP') + '  |  ' +
+					'UoT: ' + (uotVer ? ('v' + uotVer) : _('关闭')))
 			]),
 			E('div', { 'class': 'tr' }, [
 				E('div', { 'class': 'td left' }, _('累计流量 / 活跃连接 / 时长')),
@@ -74,8 +79,44 @@ return view.extend({
 	render: function(st) {
 		var self = this;
 		var currentState = st || {};
+		var statusHost = E('div', {}, [this.renderStatusNodes(currentState)]);
+		var modeContainer = E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;' });
+		var masterBtn;
 
-		var masterBtn = E('button', {
+		var renderModeButtons = function(activeMode) {
+			var btns = Object.keys(naiveRpc.modeLabels).map(function(key) {
+				var isCurrent = (activeMode === key);
+				return E('button', {
+					'class': 'btn ' + (isCurrent ? 'cbi-button-action' : 'cbi-button-neutral'),
+					'style': isCurrent ? 'font-weight:700;' : '',
+					'click': ui.createHandlerFn(self, function() {
+						return naiveRpc.setMode(key).then(function(res) {
+							if (res && res.ok === false) {
+								ui.addNotification(null, E('p', _('切换分流模式失败：') + (res.error || '')), 'warning');
+								return;
+							}
+							ui.addNotification(null, E('p', _('分流模式已切换为：') + naiveRpc.modeLabels[key]), 'info');
+							return naiveRpc.status().then(refreshUI);
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', _('切换分流模式失败：') + naiveRpc.errorMessage(err)), 'error');
+						});
+					})
+				}, naiveRpc.modeLabels[key]);
+			});
+			dom.content(modeContainer, btns);
+		};
+
+		var refreshUI = function(newSt) {
+			currentState = newSt || {};
+			dom.content(statusHost, self.renderStatusNodes(currentState));
+			if (masterBtn) {
+				masterBtn.className = 'btn ' + (currentState.enabled ? 'cbi-button-negative' : 'cbi-button-positive');
+				masterBtn.textContent = currentState.enabled ? _('关闭总开关（恢复原生直连）') : _('开启总开关（启用透明代理）');
+			}
+			renderModeButtons(currentState.routing_mode || 'bypass-cn');
+		};
+
+		masterBtn = E('button', {
 			'class': 'btn ' + (currentState.enabled ? 'cbi-button-negative' : 'cbi-button-positive'),
 			'style': 'font-size:15px;padding:8px 22px;font-weight:700;',
 			'click': ui.createHandlerFn(this, function() {
@@ -88,50 +129,33 @@ return view.extend({
 					ui.addNotification(null, E('p', _('尚未选择活跃节点，请先前往「节点管理」添加并启用节点。')), 'warning');
 					return;
 				}
-				return naiveRpc.toggle(target).then(function() {
+				return naiveRpc.toggle(target).then(function(res) {
+					if (res && res.ok === false) {
+						ui.addNotification(null, E('p', _('操作失败：') + (res.error || '')), 'warning');
+						return;
+					}
 					ui.addNotification(null, E('p', target ? _('总开关已开启，正在启动代理服务...') : _('总开关已关闭，防火墙与 DNS 已恢复原生直连。')), 'info');
 					return naiveRpc.status().then(refreshUI);
+				}).catch(function(err) {
+					ui.addNotification(null, E('p', _('切换总开关失败：') + naiveRpc.errorMessage(err)), 'error');
 				});
 			})
 		}, currentState.enabled ? _('关闭总开关（恢复原生直连）') : _('开启总开关（启用透明代理）'));
 
-		var modeContainer = E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;' });
-		var renderModeButtons = function(activeMode) {
-			modeContainer.innerHTML = '';
-			Object.keys(naiveRpc.modeLabels).forEach(function(key) {
-				var isCurrent = (activeMode === key);
-				modeContainer.appendChild(E('button', {
-					'class': 'btn ' + (isCurrent ? 'cbi-button-action' : 'cbi-button-neutral'),
-					'style': isCurrent ? 'font-weight:700;' : '',
-					'click': ui.createHandlerFn(self, function() {
-						return naiveRpc.setMode(key).then(function() {
-							ui.addNotification(null, E('p', _('分流模式已切换为：') + naiveRpc.modeLabels[key]), 'info');
-							return naiveRpc.status().then(refreshUI);
-						});
-					})
-				}, naiveRpc.modeLabels[key]));
-			});
-		};
 		renderModeButtons(currentState.routing_mode || 'bypass-cn');
-
-		var statusHost = E('div', {}, [this.renderStatusNodes(currentState)]);
 
 		var probeBox = E('div', { 'style': 'margin-top:10px;display:flex;gap:14px;flex-wrap:wrap;' }, [
 			E('span', { 'style': 'opacity:0.7' }, _('点击下方按钮执行国内直连 / 国外 TCP / 国外 UDP (UoT) 三项实测'))
 		]);
 
-		var refreshUI = function(newSt) {
-			currentState = newSt || {};
-			statusHost.innerHTML = '';
-			statusHost.appendChild(self.renderStatusNodes(currentState));
-			masterBtn.className = 'btn ' + (currentState.enabled ? 'cbi-button-negative' : 'cbi-button-positive');
-			masterBtn.textContent = currentState.enabled ? _('关闭总开关（恢复原生直连）') : _('开启总开关（启用透明代理）');
-			renderModeButtons(currentState.routing_mode || 'bypass-cn');
+		var pollFn = function() {
+			if (!statusHost.isConnected) {
+				poll.remove(pollFn);
+				return;
+			}
+			return naiveRpc.status().then(refreshUI).catch(function() {});
 		};
-
-		poll.add(function() {
-			return naiveRpc.status().then(refreshUI);
-		}, 3);
+		poll.add(pollFn, 3);
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('NaiveProxy + UoT 透明代理总览')),
@@ -145,17 +169,28 @@ return view.extend({
 					E('button', {
 						'class': 'btn cbi-button-action',
 						'click': ui.createHandlerFn(this, function() {
-							return naiveRpc.action('restart').then(function() {
+							return naiveRpc.action('restart').then(function(res) {
+								if (res && res.ok === false) {
+									ui.addNotification(null, E('p', _('重启服务失败：') + (res.error || '')), 'warning');
+									return;
+								}
 								ui.addNotification(null, E('p', _('正在重启服务...')), 'info');
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', _('重启服务失败：') + naiveRpc.errorMessage(err)), 'error');
 							});
 						})
 					}, _('重启服务')),
 					E('button', {
 						'class': 'btn cbi-button-neutral',
 						'click': ui.createHandlerFn(this, function() {
-							return naiveRpc.action('reload_rules').then(function() {
-								ui.addNotification(null, E('p', _('已发送 SIGHUP 热重载全部黑白名单规则（不断网）。')), 'info');
-								return naiveRpc.status().then(refreshUI);
+							return naiveRpc.action('reload_rules').then(function(res) {
+								if (res && res.ok) {
+									ui.addNotification(null, E('p', _('已热重载全部黑白名单规则（不断网）。')), 'info');
+									return naiveRpc.status().then(refreshUI);
+								}
+								ui.addNotification(null, E('p', _('热重载失败：') + ((res && res.error) || _('服务未运行'))), 'warning');
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', _('热重载规则失败：') + naiveRpc.errorMessage(err)), 'error');
 							});
 						})
 					}, _('热重载规则'))
@@ -176,11 +211,11 @@ return view.extend({
 				E('button', {
 					'class': 'btn cbi-button-action',
 					'click': ui.createHandlerFn(this, function() {
-						probeBox.innerHTML = '';
-						probeBox.appendChild(E('span', {}, _('正在并发检测国内直连 / 外网 TCP / 外网 UDP UoT...')));
+						dom.content(probeBox, E('span', {}, _('正在并发检测国内直连 / 外网 TCP / 外网 UDP UoT...')));
 						return naiveRpc.probe().then(function(res) {
+							res = res || {};
 							var mk = function(title, item) {
-								var ok = item && item.ok;
+								var ok = !!(item && item.ok);
 								return E('div', {
 									'style': 'padding:8px 14px;border-radius:6px;border:1px solid ' + (ok ? '#2e9e49' : '#c93b3b')
 								}, [
@@ -189,10 +224,14 @@ return view.extend({
 										ok ? (_('正常 ') + item.latency_ms + ' ms') : (_('失败: ') + ((item && item.detail) || 'N/A')))
 								]);
 							};
-							probeBox.innerHTML = '';
-							probeBox.appendChild(mk(_('国内直连'), res.direct_cn));
-							probeBox.appendChild(mk(_('外网代理 TCP'), res.proxy_tcp));
-							probeBox.appendChild(mk(_('外网代理 UDP (UoT)'), res.proxy_uot));
+							dom.content(probeBox, [
+								mk(_('国内直连'), res.direct_cn),
+								mk(_('外网代理 TCP'), res.proxy_tcp),
+								mk(_('外网代理 UDP (UoT)'), res.proxy_uot)
+							]);
+						}).catch(function(err) {
+							dom.content(probeBox, E('span', { 'style': 'color:#c93b3b;font-weight:700;' },
+								_('连通性测试请求失败：') + naiveRpc.errorMessage(err)));
 						});
 					})
 				}, _('开始连通性测试')),

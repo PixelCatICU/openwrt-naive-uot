@@ -2,22 +2,18 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProxyMode {
+    #[default]
     Tun,
     Tproxy,
 }
 
-impl Default for ProxyMode {
-    fn default() -> Self {
-        Self::Tun
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RoutingMode {
+    #[default]
     BypassCn,
     ProxyForeign,
     Global,
@@ -26,36 +22,20 @@ pub enum RoutingMode {
     Direct,
 }
 
-impl Default for RoutingMode {
-    fn default() -> Self {
-        Self::BypassCn
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DnsMode {
+    #[default]
     Realip,
     Fakeip,
 }
 
-impl Default for DnsMode {
-    fn default() -> Self {
-        Self::Realip
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LanAclDefault {
+    #[default]
     Default,
     WhitelistOnly,
-}
-
-impl Default for LanAclDefault {
-    fn default() -> Self {
-        Self::Default
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,8 +341,32 @@ impl RouterConfig {
         if self.tun.mtu < 576 || self.tun.mtu > 9000 {
             return Err(format!("invalid tun.mtu: {} (expected 576..=9000)", self.tun.mtu));
         }
-        if self.upstream.primary_socks.trim().is_empty() {
-            return Err("upstream.primary_socks must not be empty".to_string());
+        if self.tun.name.is_empty()
+            || self.tun.name.len() >= 16
+            || self.tun.name.bytes().any(|b| b == 0 || b == b'/' || b.is_ascii_whitespace())
+        {
+            return Err(format!("invalid tun.name: {:?}", self.tun.name));
+        }
+        let primary = self.upstream.primary_socks.trim();
+        if primary.is_empty() || primary.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+            return Err("upstream.primary_socks must be a valid host:port".to_string());
+        }
+        if self.upstream.probe_host.trim().is_empty()
+            || self.upstream.probe_host.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(format!("invalid upstream.probe_host: {:?}", self.upstream.probe_host));
+        }
+        if self.proxy_mode == ProxyMode::Tproxy && self.tproxy.listen_v4.parse::<std::net::SocketAddr>().is_err() {
+            return Err(format!("invalid tproxy.listen_v4: {}", self.tproxy.listen_v4));
+        }
+        if self.mixed.enabled && self.mixed.listen.parse::<std::net::SocketAddr>().is_err() {
+            return Err(format!("invalid mixed.listen: {}", self.mixed.listen));
+        }
+        if self.dns.enabled && self.dns.listen.parse::<std::net::SocketAddr>().is_err() {
+            return Err(format!("invalid dns.listen: {}", self.dns.listen));
+        }
+        if !self.api.listen.is_empty() && self.api.listen.parse::<std::net::SocketAddr>().is_err() {
+            return Err(format!("invalid api.listen: {}", self.api.listen));
         }
         Ok(())
     }

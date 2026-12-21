@@ -110,11 +110,15 @@ impl IpRadixSet {
         if line.is_empty() {
             return false;
         }
-        let cleaned = line
-            .strip_prefix("ip-cidr:")
-            .or_else(|| line.strip_prefix("ip6-cidr:"))
-            .unwrap_or(line)
-            .trim();
+        let lower_prefix = line.get(..9).unwrap_or("");
+        let cleaned = if lower_prefix.eq_ignore_ascii_case("ip6-cidr:") {
+            &line[9..]
+        } else if line.get(..8).unwrap_or("").eq_ignore_ascii_case("ip-cidr:") {
+            &line[8..]
+        } else {
+            line
+        }
+        .trim();
 
         if let Some((ip_part, pfx_part)) = cleaned.split_once('/') {
             let Ok(prefix) = pfx_part.trim().parse::<u8>() else {

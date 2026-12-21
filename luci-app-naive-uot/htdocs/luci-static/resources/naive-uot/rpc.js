@@ -66,6 +66,11 @@ return baseclass.extend({
 		params: ['source']
 	}),
 
+	clearLogs: rpc.declare({
+		object: 'luci.naive-uot',
+		method: 'clear_logs'
+	}),
+
 	backupExport: rpc.declare({
 		object: 'luci.naive-uot',
 		method: 'backup_export'
@@ -78,7 +83,7 @@ return baseclass.extend({
 	}),
 
 	formatBytes: function(bytes) {
-		var n = Number(bytes) || 0;
+		var n = Math.max(0, Number(bytes) || 0);
 		var units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
 		var i = 0;
 		while (n >= 1024 && i < units.length - 1) {
@@ -89,7 +94,7 @@ return baseclass.extend({
 	},
 
 	formatDuration: function(secs) {
-		var s = Number(secs) || 0;
+		var s = Math.max(0, Math.floor(Number(secs) || 0));
 		var d = Math.floor(s / 86400);
 		var h = Math.floor((s % 86400) / 3600);
 		var m = Math.floor((s % 3600) / 60);
@@ -100,6 +105,12 @@ return baseclass.extend({
 		if (m > 0 || parts.length) parts.push(m + 'm');
 		parts.push(r + 's');
 		return parts.join(' ');
+	},
+
+	errorMessage: function(err) {
+		if (!err) return _('未知错误');
+		if (typeof err === 'string') return err;
+		return err.message || String(err);
 	},
 
 	modeLabels: {

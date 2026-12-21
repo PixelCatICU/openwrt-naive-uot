@@ -2,6 +2,7 @@ pub mod domain_trie;
 pub mod ip_radix;
 
 use crate::config::{LanAclDefault, LanDevicePolicy, RouterConfig, RoutingMode};
+use crate::socks5::normalize_ip;
 use domain_trie::DomainMatcher;
 use ip_radix::{is_private_or_reserved, IpRadixSet};
 use serde::Serialize;
@@ -90,7 +91,7 @@ impl RuleEngine {
         // 2. LAN ACL devices
         for entry in &cfg.lan_acl.rules {
             if let Ok(ip) = entry.ip.trim().parse::<IpAddr>() {
-                engine.lan_devices.insert(ip, entry.policy);
+                engine.lan_devices.insert(normalize_ip(ip), entry.policy);
             }
         }
 
@@ -251,7 +252,15 @@ impl RuleEngine {
             }
         }
 
-        // 5. Explicit Proxy Blacklist
+        // 5. LAN Device ACL Direct / WhitelistOnly bypass (takes precedence over proxy blacklists!)
+        let lan_policy = src_ip.map(|sip| self.lan_devices.get(&normalize_ip(sip)).copied());
+        match lan_policy {
+            Some(Some(LanDevicePolicy::Direct)) => return Action::Direct,
+            Some(None) if self.lan_default == LanAclDefault::WhitelistOnly => return Action::Direct,
+            _ => {}
+        }
+
+        // 6. Explicit Proxy Blacklist
         let mut action: Option<Action> = None;
         if let Some(d) = dst_domain {
             if self.proxy_domains.matches(d) {
@@ -266,26 +275,16 @@ impl RuleEngine {
             }
         }
 
-        // 6. LAN Device ACL & Effective Routing Mode
+        // 7. LAN Device ACL Global / per-device mode & Active Routing Mode
         if action.is_none() {
-            let effective_mode = if let Some(sip) = src_ip {
-                match self.lan_devices.get(&sip) {
-                    Some(LanDevicePolicy::Direct) => return Action::Direct,
-                    Some(LanDevicePolicy::Global) => {
-                        action = Some(Action::Proxy);
-                        self.mode
-                    }
-                    Some(LanDevicePolicy::BypassCn) => RoutingMode::BypassCn,
-                    Some(LanDevicePolicy::ProxyForeign) => RoutingMode::ProxyForeign,
-                    None => {
-                        if self.lan_default == LanAclDefault::WhitelistOnly {
-                            return Action::Direct;
-                        }
-                        self.mode
-                    }
+            let effective_mode = match lan_policy {
+                Some(Some(LanDevicePolicy::Global)) => {
+                    action = Some(Action::Proxy);
+                    self.mode
                 }
-            } else {
-                self.mode
+                Some(Some(LanDevicePolicy::BypassCn)) => RoutingMode::BypassCn,
+                Some(Some(LanDevicePolicy::ProxyForeign)) => RoutingMode::ProxyForeign,
+                _ => self.mode,
             };
 
             if action.is_none() {

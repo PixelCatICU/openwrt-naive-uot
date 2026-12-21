@@ -7,18 +7,52 @@ USE_PROCD=1
 RUN_DIR="/var/etc/naive-uot"
 SHARE_DIR="/usr/share/naive-uot"
 DNSMASQ_BAK="/etc/naive-uot/.dnsmasq.bak"
+POSTSTART_PID="/var/run/naive-uot-poststart.pid"
+POSTSTART_GEN="/var/run/naive-uot-poststart.gen"
+
+cancel_poststart() {
+	rm -f "$POSTSTART_GEN"
+	if [ -f "$POSTSTART_PID" ]; then
+		old_pid="$(cat "$POSTSTART_PID" 2>/dev/null || true)"
+		case "$old_pid" in
+			''|*[!0-9]*) ;;
+			*) kill "$old_pid" 2>/dev/null || true ;;
+		esac
+		rm -f "$POSTSTART_PID"
+	fi
+}
+
+is_router_running() {
+	pidof naive-router >/dev/null 2>&1 || pgrep -x naive-router >/dev/null 2>&1
+}
 
 setup_dnsmasq() {
 	dns_enabled="$(uci -q get naive-uot.dns.enabled || echo 1)"
 	dns_port="$(uci -q get naive-uot.dns.listen_port || echo 5353)"
-	[ "$dns_enabled" = "1" ] || return 0
+	case "$dns_port" in
+		''|*[!0-9]*) dns_port=5353 ;;
+		*) [ "$dns_port" -ge 1 ] && [ "$dns_port" -le 65535 ] || dns_port=5353 ;;
+	esac
+
+	if [ "$dns_enabled" != "1" ]; then
+		restore_dnsmasq
+		return 0
+	fi
+
+	uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1 || return 0
 
 	mkdir -p /etc/naive-uot
 	if [ ! -f "$DNSMASQ_BAK" ]; then
+		noresolv_val="$(uci -q get dhcp.@dnsmasq[0].noresolv || true)"
 		{
-			printf 'NORESOLV=%s\n' "$(uci -q get dhcp.@dnsmasq[0].noresolv || echo '')"
-			printf 'SERVERS=%s\n' "$(uci -q get dhcp.@dnsmasq[0].server || echo '')"
-		} > "$DNSMASQ_BAK"
+			printf 'NORESOLV=%s\n' "$noresolv_val"
+			uci -q -d '
+' get dhcp.@dnsmasq[0].server 2>/dev/null | while IFS= read -r srv; do
+				[ -n "$srv" ] || continue
+				[ "$srv" = "127.0.0.1#${dns_port}" ] && continue
+				printf 'SERVER=%s\n' "$srv"
+			done
+		} > "${DNSMASQ_BAK}.tmp" && mv -f "${DNSMASQ_BAK}.tmp" "$DNSMASQ_BAK"
 	fi
 
 	uci set dhcp.@dnsmasq[0].noresolv='1'
@@ -30,39 +64,86 @@ setup_dnsmasq() {
 
 restore_dnsmasq() {
 	[ -f "$DNSMASQ_BAK" ] || return 0
-	# shellcheck disable=SC1090
-	. "$DNSMASQ_BAK"
-	if [ -n "${NORESOLV:-}" ]; then
-		uci set dhcp.@dnsmasq[0].noresolv="$NORESOLV"
+	uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1 || {
+		rm -f "$DNSMASQ_BAK"
+		return 0
+	}
+
+	noresolv_val=""
+	uci -q delete dhcp.@dnsmasq[0].server || true
+
+	while IFS= read -r line; do
+		case "$line" in
+			NORESOLV=*)
+				noresolv_val="${line#NORESOLV=}"
+				;;
+			SERVER=*)
+				srv="${line#SERVER=}"
+				[ -n "$srv" ] && uci add_list dhcp.@dnsmasq[0].server="$srv"
+				;;
+			SERVERS=*)
+				# Backward compatibility with legacy backup format
+				legacy_srvs="${line#SERVERS=}"
+				for srv in $legacy_srvs; do
+					[ -n "$srv" ] && uci add_list dhcp.@dnsmasq[0].server="$srv"
+				done
+				;;
+		esac
+	done < "$DNSMASQ_BAK"
+
+	if [ -n "$noresolv_val" ]; then
+		uci set dhcp.@dnsmasq[0].noresolv="$noresolv_val"
 	else
 		uci -q delete dhcp.@dnsmasq[0].noresolv || true
 	fi
-	uci -q delete dhcp.@dnsmasq[0].server || true
-	for srv in ${SERVERS:-}; do
-		uci add_list dhcp.@dnsmasq[0].server="$srv"
-	done
 	uci commit dhcp
 	rm -f "$DNSMASQ_BAK"
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
+validate_cron_schedule() {
+	# Accept strictly a single line of 5 whitespace-separated cron fields using only [0-9*,/-]
+	printf '%s\n' "$1" | awk '
+	NR == 1 && NF == 5 {
+		ok = 1
+		for (i = 1; i <= 5; i++) {
+			if ($i !~ /^[0-9*,\/-]+$/) ok = 0
+		}
+		if (ok) res = $1 " " $2 " " $3 " " $4 " " $5
+	}
+	NR > 1 { ok = 0 }
+	END {
+		if (NR == 1 && ok) {
+			printf "%s", res
+			exit 0
+		}
+		exit 1
+	}'
 }
 
 setup_cron() {
 	auto_rules="$(uci -q get naive-uot.update.auto_update_rules || echo 1)"
 	auto_naive="$(uci -q get naive-uot.update.auto_update_naive || echo 0)"
 	auto_pkg="$(uci -q get naive-uot.update.auto_update_pkg || echo 0)"
-	sched="$(uci -q get naive-uot.update.cron_schedule || echo '0 4 * * *')"
+	raw_sched="$(uci -q get naive-uot.update.cron_schedule || echo '0 4 * * *')"
+	sched="$(validate_cron_schedule "$raw_sched" 2>/dev/null || echo '0 4 * * *')"
 
 	mkdir -p /etc/crontabs
 	touch /etc/crontabs/root
+	had_entry=0
+	grep -q 'naive-uot/updater\.sh' /etc/crontabs/root 2>/dev/null && had_entry=1
 	sed -i '/naive-uot\/updater\.sh/d' /etc/crontabs/root 2>/dev/null || true
 
 	if [ "$auto_rules" = "1" ] || [ "$auto_naive" = "1" ] || [ "$auto_pkg" = "1" ]; then
-		printf '%s %s/updater.sh cron >/tmp/naive-uot-update.log 2>&1\n' "$sched" "$SHARE_DIR" >> /etc/crontabs/root
-		/etc/init.d/cron reload >/dev/null 2>&1 || true
+		printf '%s %s/updater.sh cron >/dev/null 2>&1\n' "$sched" "$SHARE_DIR" >> /etc/crontabs/root
+		/etc/init.d/cron restart >/dev/null 2>&1 || /etc/init.d/cron reload >/dev/null 2>&1 || true
+	elif [ "$had_entry" = "1" ]; then
+		/etc/init.d/cron restart >/dev/null 2>&1 || /etc/init.d/cron reload >/dev/null 2>&1 || true
 	fi
 }
 
 start_service() {
+	cancel_poststart
 	enabled="$(uci -q get naive-uot.main.enabled || echo 0)"
 	setup_cron
 
@@ -74,7 +155,14 @@ start_service() {
 	fi
 
 	naive_bin="$(uci -q get naive-uot.main.naive_bin || echo /usr/bin/naive)"
-	if [ ! -x "$naive_bin" ]; then
+	case "$naive_bin" in
+		/*) ;;
+		*)
+			logger -t naive-uot -p user.err "invalid naive_bin path: $naive_bin"
+			return 1
+			;;
+	esac
+	if [ ! -f "$naive_bin" ] || [ ! -x "$naive_bin" ]; then
 		logger -t naive-uot -p user.err "naive binary not found at $naive_bin; please download it via LuCI Auto-Update."
 		return 1
 	fi
@@ -108,15 +196,55 @@ start_service() {
 	procd_set_param file "${RUN_DIR}/router.json"
 	procd_close_instance
 
-	# 3. Apply firewall4/nftables & dnsmasq asynchronously after procd spawns instances
+	# 3. Apply firewall4/nftables & dnsmasq once procd spawns naive-router
+	proxy_mode="$(uci -q get naive-uot.main.proxy_mode || echo tun)"
+	tun_name="$(uci -q get naive-uot.main.tun_name || echo naive0)"
+	poststart_seq=$(( ${poststart_seq:-0} + 1 ))
+	gen="$$-${poststart_seq}-$(date +%s 2>/dev/null || echo 0)"
+	printf '%s\n' "$gen" > "$POSTSTART_GEN"
 	(
-		sleep 1
-		"${SHARE_DIR}/firewall.sh" start
-		setup_dnsmasq
-	) &
+		trap 'cur_gen="$(cat "$POSTSTART_GEN" 2>/dev/null || true)"; [ "$cur_gen" = "$gen" ] && rm -f "$POSTSTART_PID" "$POSTSTART_GEN"' EXIT
+
+		# Wait for procd to launch naive-router (and create TUN device in tun mode)
+		tries=0
+		ready=0
+		while [ "$tries" -lt 30 ]; do
+			cur_gen="$(cat "$POSTSTART_GEN" 2>/dev/null || true)"
+			[ "$cur_gen" = "$gen" ] || exit 0
+			[ "$(uci -q get naive-uot.main.enabled || echo 0)" = "1" ] || exit 0
+			if is_router_running; then
+				if [ "$proxy_mode" != "tun" ] || ip link show "$tun_name" >/dev/null 2>&1; then
+					ready=1
+					break
+				fi
+			fi
+			sleep 1
+			tries=$((tries + 1))
+		done
+
+		cur_gen="$(cat "$POSTSTART_GEN" 2>/dev/null || true)"
+		[ "$cur_gen" = "$gen" ] || exit 0
+		[ "$(uci -q get naive-uot.main.enabled || echo 0)" = "1" ] || exit 0
+
+		if [ "$ready" != "1" ]; then
+			logger -t naive-uot -p user.err "naive-router failed to become ready within timeout; skipping firewall/dnsmasq takeover"
+			exit 1
+		fi
+
+		if "${SHARE_DIR}/firewall.sh" start; then
+			cur_gen="$(cat "$POSTSTART_GEN" 2>/dev/null || true)"
+			[ "$cur_gen" = "$gen" ] || exit 0
+			setup_dnsmasq
+		else
+			logger -t naive-uot -p user.err "firewall setup failed; keeping dnsmasq intact"
+			exit 1
+		fi
+	) </dev/null >/dev/null 2>&1 &
+	printf '%s\n' "$!" > "$POSTSTART_PID"
 }
 
 stop_service() {
+	cancel_poststart
 	"${SHARE_DIR}/firewall.sh" stop
 	restore_dnsmasq
 }

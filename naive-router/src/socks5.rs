@@ -29,6 +29,21 @@ impl std::fmt::Display for TargetAddr {
     }
 }
 
+/// Unmap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to plain IPv4 so routing, ACL, and TUN/TProxy stay consistent.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+pub fn normalize_socket_addr(sa: SocketAddr) -> SocketAddr {
+    SocketAddr::new(normalize_ip(sa.ip()), sa.port())
+}
+
 #[cfg(target_os = "linux")]
 pub fn set_socket_mark(socket: &Socket, mark: u32) -> io::Result<()> {
     if mark == 0 {
@@ -48,6 +63,7 @@ pub async fn dial_direct_tcp(
     so_mark: u32,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
+    let addr = normalize_socket_addr(addr);
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -82,6 +98,9 @@ pub fn bind_direct_udp(is_v6: bool, so_mark: u32) -> io::Result<UdpSocket> {
         (Domain::IPV4, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if is_v6 {
+        let _ = sock.set_only_v6(true);
+    }
     sock.set_nonblocking(true)?;
     set_socket_mark(&sock, so_mark)?;
     sock.bind(&bind_addr.into())?;
@@ -95,12 +114,13 @@ pub async fn socks5_connect(
     target: &TargetAddr,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(proxy_addr))
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(proxy_addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 proxy connect timeout"))??;
     let _ = stream.set_nodelay(true);
 
-    tokio::time::timeout(timeout, socks5_handshake(&mut stream, target))
+    tokio::time::timeout_at(deadline, socks5_handshake(&mut stream, target))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timeout"))??;
 
@@ -129,9 +149,15 @@ async fn socks5_handshake(stream: &mut TcpStream, target: &TargetAddr) -> io::Re
             req.extend_from_slice(&v4.port().to_be_bytes());
         }
         TargetAddr::Ip(SocketAddr::V6(v6)) => {
-            req.push(0x04);
-            req.extend_from_slice(&v6.ip().octets());
-            req.extend_from_slice(&v6.port().to_be_bytes());
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                req.push(0x01);
+                req.extend_from_slice(&v4.octets());
+                req.extend_from_slice(&v6.port().to_be_bytes());
+            } else {
+                req.push(0x04);
+                req.extend_from_slice(&v6.ip().octets());
+                req.extend_from_slice(&v6.port().to_be_bytes());
+            }
         }
         TargetAddr::Domain(host, port) => {
             let hb = host.as_bytes();

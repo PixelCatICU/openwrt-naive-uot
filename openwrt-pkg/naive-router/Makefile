@@ -23,14 +23,31 @@ define Package/naive-router/description
   PixelCatICU/forwardproxy without sing-box.
 endef
 
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+endef
+
+define Build/Configure
+	true
+endef
+
 define Build/Compile
 	cd $(CURDIR)/../../naive-router && \
-	cargo build --release --locked
+	if [ -n "$(CARGO_BUILD_TARGET)" ]; then \
+		RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static" \
+		cargo build --release --locked --target "$(CARGO_BUILD_TARGET)"; \
+	else \
+		cargo build --release --locked; \
+	fi
 endef
 
 define Package/naive-router/install
 	$(INSTALL_DIR) $(1)/usr/bin
-	$(INSTALL_BIN) $(CURDIR)/../../naive-router/target/release/naive-router $(1)/usr/bin/naive-router
+	if [ -n "$(CARGO_BUILD_TARGET)" ]; then \
+		$(INSTALL_BIN) $(CURDIR)/../../naive-router/target/$(CARGO_BUILD_TARGET)/release/naive-router $(1)/usr/bin/naive-router; \
+	else \
+		$(INSTALL_BIN) $(CURDIR)/../../naive-router/target/release/naive-router $(1)/usr/bin/naive-router; \
+	fi
 endef
 
 $(eval $(call BuildPackage,naive-router))

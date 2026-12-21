@@ -60,7 +60,7 @@ impl DomainMatcher {
 
     pub fn add_keyword(&mut self, raw: &str) {
         let kw = raw.trim().to_ascii_lowercase();
-        if !kw.is_empty() {
+        if !kw.is_empty() && !self.keywords.iter().any(|k| k == &kw) {
             self.keywords.push(kw);
             self.count += 1;
         }
@@ -72,8 +72,13 @@ impl DomainMatcher {
         if line.is_empty() || line.starts_with('#') || line.starts_with('!') || line.starts_with('[') {
             return false;
         }
-        // Strip inline comments
-        let line = line.split('#').next().unwrap_or(line).trim();
+        // Ignore AdBlock cosmetic/element-hiding rules BEFORE stripping `#` comments
+        // (e.g. `github.com##.ad-banner`, `google.com#@#.ad` must NEVER turn into blocking `github.com`!)
+        if line.contains("##") || line.contains("#@#") || line.contains("#?#") || line.contains("#$#") {
+            return false;
+        }
+        // Strip inline comments only when preceded by whitespace
+        let line = strip_inline_comment(line);
         if line.is_empty() {
             return false;
         }
@@ -100,7 +105,11 @@ impl DomainMatcher {
         }
 
         // dnsmasq-china-list format: server=/baidu.com/114.114.114.114 or address=/ads.com/0.0.0.0
-        if let Some(rest) = line.strip_prefix("server=/").or_else(|| line.strip_prefix("address=/")) {
+        if let Some(rest) = line
+            .strip_prefix("server=/")
+            .or_else(|| line.strip_prefix("address=/"))
+            .or_else(|| line.strip_prefix("local=/"))
+        {
             if let Some(dom) = rest.split('/').next() {
                 if is_domain_like(dom) {
                     self.add_suffix(dom);
@@ -113,7 +122,7 @@ impl DomainMatcher {
         // AdBlock / GFWList format: ||example.com^ or ||example.com
         if let Some(rest) = line.strip_prefix("||") {
             let dom = rest
-                .split(|c| c == '^' || c == '/' || c == '$' || c == ':')
+                .split(['^', '/', '$', ':'])
                 .next()
                 .unwrap_or("");
             if is_domain_like(dom) {
@@ -138,14 +147,19 @@ impl DomainMatcher {
             return false;
         }
 
-        // Hosts file format: 0.0.0.0 ads.example.com or 127.0.0.1 ads.example.com
+        // Hosts file format: 0.0.0.0 ads.example.com [ads2.example.com ...]
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 && (parts[0] == "0.0.0.0" || parts[0] == "127.0.0.1" || parts[0] == "::") {
-            if is_domain_like(parts[1]) {
-                self.add_suffix(parts[1]);
-                return true;
+        if parts.len() >= 2
+            && matches!(parts[0], "0.0.0.0" | "127.0.0.1" | "::" | "::1")
+        {
+            let mut added = false;
+            for &host in &parts[1..] {
+                if is_domain_like(host) {
+                    self.add_suffix(host);
+                    added = true;
+                }
             }
-            return false;
+            return added;
         }
 
         // Plain domain or `.example.com` (skip pure IP / CIDR lines)
@@ -232,20 +246,27 @@ fn is_domain_like(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
 }
 
+fn strip_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return line[..i].trim();
+        }
+    }
+    line.trim()
+}
+
 /// Detect and decode pure Base64 GFWList payloads (`[AutoProxy ...]` when decoded).
 fn maybe_decode_base64_gfwlist(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('.') || trimmed.contains(':') || trimmed.contains('/') {
-        // Note: base64 may contain '/', so only short-circuit if it has spaces or '.' or ':'
-        if trimmed.contains('.') || trimmed.contains(':') || trimmed.contains(' ') {
-            return None;
-        }
+    if trimmed.is_empty() || trimmed.contains('.') || trimmed.contains(':') || trimmed.contains(' ') {
+        return None;
     }
     let compact: Vec<u8> = trimmed
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if compact.len() < 16 || compact.len() % 4 != 0 {
+    if compact.len() < 16 || !compact.len().is_multiple_of(4) {
         return None;
     }
     let decoded = base64_decode(&compact)?;
@@ -261,16 +282,25 @@ fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut i = 0;
     while i < input.len() {
+        let is_last = i + 4 == input.len();
         let a = b64_val(input[i])?;
         let b = b64_val(input[i + 1])?;
-        let c = if input[i + 2] == b'=' { 0 } else { b64_val(input[i + 2])? };
-        let d = if input[i + 3] == b'=' { 0 } else { b64_val(input[i + 3])? };
+        let pad2 = input[i + 2] == b'=';
+        let pad3 = input[i + 3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return None;
+        }
+        if pad2 && !pad3 {
+            return None;
+        }
+        let c = if pad2 { 0 } else { b64_val(input[i + 2])? };
+        let d = if pad3 { 0 } else { b64_val(input[i + 3])? };
         let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
         out.push(((triple >> 16) & 0xff) as u8);
-        if input[i + 2] != b'=' {
+        if !pad2 {
             out.push(((triple >> 8) & 0xff) as u8);
         }
-        if input[i + 3] != b'=' {
+        if !pad3 {
             out.push((triple & 0xff) as u8);
         }
         i += 4;

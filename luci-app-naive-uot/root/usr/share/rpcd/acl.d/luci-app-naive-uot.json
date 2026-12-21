@@ -24,6 +24,7 @@
 					"import_nodes",
 					"save_custom_rules",
 					"update",
+					"clear_logs",
 					"backup_import"
 				]
 			}

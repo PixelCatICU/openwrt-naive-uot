@@ -162,8 +162,15 @@ fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), S
         let (host, after) = rest
             .split_once(']')
             .ok_or_else(|| format!("malformed IPv6 host: {hp}"))?;
+        if host.is_empty() {
+            return Err("empty IPv6 server host".to_string());
+        }
         let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<u16>().map_err(|_| format!("invalid port: {p}"))?
+            let parsed = p.parse::<u16>().map_err(|_| format!("invalid port: {p}"))?;
+            if parsed == 0 {
+                return Err("port must be 1..=65535".to_string());
+            }
+            parsed
         } else if after.is_empty() {
             default_port
         } else {
@@ -174,6 +181,9 @@ fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), S
 
     if let Some((h, p)) = hp.rsplit_once(':') {
         let port = p.parse::<u16>().map_err(|_| format!("invalid port: {p}"))?;
+        if port == 0 {
+            return Err("port must be 1..=65535".to_string());
+        }
         if h.is_empty() {
             return Err("empty server host".to_string());
         }
@@ -205,6 +215,17 @@ pub fn parse_import_text(input: &str) -> Vec<ParsedNode> {
         let l = line.trim();
         if l.is_empty() || l.starts_with('#') {
             continue;
+        }
+        let cleaned_line = l.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';');
+        let starts_with_scheme = cleaned_line.starts_with("naive+https://")
+            || cleaned_line.starts_with("naive+quic://")
+            || cleaned_line.starts_with("https://")
+            || cleaned_line.starts_with("quic://");
+        if starts_with_scheme && cleaned_line.matches("://").count() == 1 {
+            if let Ok(node) = parse_naive_uri(cleaned_line) {
+                results.push(node);
+                continue;
+            }
         }
         // Extract token starting with naive+https:// or naive+quic:// anywhere on the line
         for token in l.split_whitespace() {
@@ -250,6 +271,7 @@ fn collect_json_nodes(val: &Value, out: &mut Vec<ParsedNode>) {
                     .get("server_port")
                     .or_else(|| map.get("port"))
                     .and_then(|v| v.as_u64())
+                    .filter(|&p| (1..=65535).contains(&p))
                     .unwrap_or(443) as u16;
                 let username = map
                     .get("username")
@@ -295,6 +317,18 @@ fn collect_json_nodes(val: &Value, out: &mut Vec<ParsedNode>) {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(1)
                     .clamp(1, 8) as u16;
+                let padding = map.get("padding").and_then(|v| v.as_bool()).unwrap_or(true);
+                let extra_headers = map
+                    .get("extra_headers")
+                    .or_else(|| map.get("extra-headers"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let host_resolver_ip = map
+                    .get("host_resolver_ip")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 out.push(ParsedNode {
                     remark,
                     protocol,
@@ -302,11 +336,11 @@ fn collect_json_nodes(val: &Value, out: &mut Vec<ParsedNode>) {
                     port,
                     username,
                     password,
-                    padding: true,
+                    padding,
                     uot_version,
                     insecure_concurrency,
-                    extra_headers: String::new(),
-                    host_resolver_ip: String::new(),
+                    extra_headers,
+                    host_resolver_ip,
                 });
             }
         }

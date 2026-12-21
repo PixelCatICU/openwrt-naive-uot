@@ -25,15 +25,18 @@ jobs:
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: >
             x86_64-unknown-linux-musl
             aarch64-unknown-linux-musl
             armv7-unknown-linux-musleabihf
             riscv64gc-unknown-linux-musl
 
-      - name: Run Rust Unit & Integration Tests
+      - name: Run Rust Unit & Integration Tests and Clippy
         working-directory: naive-router
-        run: cargo test -- --nocapture
+        run: |
+          cargo test -- --nocapture
+          cargo clippy --all-targets -- -D warnings
 
       - name: Lint OpenWrt POSIX Shell Scripts & JSON
         run: |
@@ -45,15 +48,20 @@ jobs:
           do
             sh -n "$f"
           done
+          bash -n scripts/build-ipk.sh
           python3 -m json.tool luci-app-naive-uot/root/usr/share/rpcd/acl.d/luci-app-naive-uot.json >/dev/null
           python3 -m json.tool luci-app-naive-uot/root/usr/share/luci/menu.d/luci-app-naive-uot.json >/dev/null
 
       - name: Build All Architecture IPKs
         env:
-          VERSION: ${{ github.event.inputs.version || github.ref_name }}
+          RAW_VERSION: ${{ github.event.inputs.version || github.ref_name }}
         run: |
-          CLEAN_VER="${VERSION#v}"
-          VERSION="${CLEAN_VER}-1" bash scripts/build-ipk.sh
+          CLEAN_VER="${RAW_VERSION#v}"
+          case "$CLEAN_VER" in
+            *-[0-9]*) PKG_VER="$CLEAN_VER" ;;
+            *)        PKG_VER="${CLEAN_VER}-1" ;;
+          esac
+          VERSION="$PKG_VER" bash scripts/build-ipk.sh
           ls -lh dist/
 
       - name: Upload Build Artifacts

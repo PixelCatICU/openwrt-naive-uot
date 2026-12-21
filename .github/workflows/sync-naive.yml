@@ -36,20 +36,27 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_NAIVE_TAG: ${{ inputs.naive_tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           CURRENT="$(tr -d '[:space:]' < NAIVE_VERSION 2>/dev/null || echo '')"
-          if [[ -n "${{ inputs.naive_tag }}" ]]; then
-            TARGET="${{ inputs.naive_tag }}"
+          if [[ -n "$INPUT_NAIVE_TAG" ]]; then
+            if [[ ! "$INPUT_NAIVE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "ERROR: Invalid naive_tag format: $INPUT_NAIVE_TAG" >&2
+              exit 1
+            fi
+            TARGET="$INPUT_NAIVE_TAG"
           else
-            TARGET="$(curl -fsSL https://api.github.com/repos/klzgrad/naiveproxy/releases/latest | python3 -c 'import sys,json; print(json.load(sys.stdin)["tag_name"])')"
+            TARGET="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" https://api.github.com/repos/klzgrad/naiveproxy/releases/latest | python3 -c 'import sys,json; print(json.load(sys.stdin)["tag_name"])')"
           fi
           echo "current=${CURRENT}" >> "$GITHUB_OUTPUT"
           echo "target=${TARGET}" >> "$GITHUB_OUTPUT"
-          if [[ "${{ github.event_name }}" == "schedule" ]] && [[ "$CURRENT" == "$TARGET" ]]; then
+          if [[ "$EVENT_NAME" == "schedule" ]] && [[ "$CURRENT" == "$TARGET" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "Already synced to latest klzgrad/naiveproxy (${TARGET}); skipping."
-          elif [[ "${{ inputs.force }}" != "true" ]] && [[ "$CURRENT" == "$TARGET" ]] && gh release view "naive-${TARGET}" >/dev/null 2>&1; then
+          elif [[ "$INPUT_FORCE" != "true" ]] && [[ "$CURRENT" == "$TARGET" ]] && gh release view "naive-${TARGET}" >/dev/null 2>&1; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "Release naive-${TARGET} already exists; skipping."
           else
@@ -59,16 +66,19 @@ jobs:
 
       - name: Download upstream naiveproxy tarballs & build OpenWrt IPKs
         if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ steps.check.outputs.target }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.check.outputs.target }}"
+          TAG="$TARGET_TAG"
           CLEAN_VER="${TAG#v}"
           mkdir -p dist-naive tmp-naive
 
-          curl -fsSL "https://api.github.com/repos/klzgrad/naiveproxy/releases/tags/${TAG}" -o tmp-naive/release.json
+          curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/klzgrad/naiveproxy/releases/tags/${TAG}" -o tmp-naive/release.json
 
           python3 - "$TAG" "$CLEAN_VER" <<'PYEOF'
-          import hashlib, io, json, os, subprocess, sys, tarfile, urllib.request
+          import gzip, hashlib, io, json, os, shutil, sys, tarfile, urllib.request
 
           tag, clean_ver = sys.argv[1], sys.argv[2]
           with open("tmp-naive/release.json", "r", encoding="utf-8") as f:
@@ -92,21 +102,22 @@ jobs:
           FIXED_MTIME = 1735689600
           def make_tar_gz(entries):
               buf = io.BytesIO()
-              with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
-                  for arcname, data, mode in entries:
-                      ti = tarfile.TarInfo(name=arcname)
-                      ti.uid = ti.gid = 0
-                      ti.uname = ti.gname = "root"
-                      ti.mtime = FIXED_MTIME
-                      if data is None:
-                          ti.type = tarfile.DIRTYPE
-                          ti.mode = mode
-                          tf.addfile(ti)
-                      else:
-                          ti.type = tarfile.REGTYPE
-                          ti.mode = mode
-                          ti.size = len(data)
-                          tf.addfile(ti, io.BytesIO(data))
+              with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=FIXED_MTIME) as gz:
+                  with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                      for arcname, data, mode in entries:
+                          ti = tarfile.TarInfo(name=arcname)
+                          ti.uid = ti.gid = 0
+                          ti.uname = ti.gname = "root"
+                          ti.mtime = FIXED_MTIME
+                          if data is None:
+                              ti.type = tarfile.DIRTYPE
+                              ti.mode = mode
+                              tf.addfile(ti)
+                          else:
+                              ti.type = tarfile.REGTYPE
+                              ti.mode = mode
+                              ti.size = len(data)
+                              tf.addfile(ti, io.BytesIO(data))
               return buf.getvalue()
 
           checksums = []
@@ -127,13 +138,18 @@ jobs:
               dl_path = os.path.join("tmp-naive", chosen_name)
               if not os.path.exists(dl_path):
                   print(f"Downloading {chosen_name} ...")
-                  urllib.request.urlretrieve(url, dl_path)
+                  req = urllib.request.Request(url, headers={"User-Agent": "openwrt-naive-uot-sync/1.0"})
+                  with urllib.request.urlopen(req, timeout=120) as resp, open(dl_path, "wb") as out_f:
+                      shutil.copyfileobj(resp, out_f)
 
               naive_bytes = None
               with tarfile.open(dl_path, "r:xz") as tf:
                   for m in tf.getmembers():
                       if m.isfile() and os.path.basename(m.name) == "naive":
-                          naive_bytes = tf.extractfile(m).read()
+                          fobj = tf.extractfile(m)
+                          if fobj is not None:
+                              naive_bytes = fobj.read()
+                              fobj.close()
                           break
               if not naive_bytes:
                   print(f"ERROR: 'naive' binary not found in {chosen_name}")
@@ -170,6 +186,10 @@ jobs:
               checksums.append((out_name, sha))
               print(f"Built {out_name} ({len(ipk_bytes)//1024} KiB)")
 
+          if not checksums:
+              print("ERROR: Zero naiveproxy IPKs built!", file=sys.stderr)
+              sys.exit(1)
+
           with open("dist-naive/SHA256SUMS", "w", encoding="utf-8") as f:
               for name, sha in checksums:
                   f.write(f"{sha}  {name}\n")
@@ -179,14 +199,16 @@ jobs:
 
       - name: Update NAIVE_VERSION on main
         if: steps.check.outputs.skip != 'true' && steps.check.outputs.current != steps.check.outputs.target
+        env:
+          TARGET_TAG: ${{ steps.check.outputs.target }}
         run: |
           set -euo pipefail
-          echo "${{ steps.check.outputs.target }}" > NAIVE_VERSION
+          printf '%s\n' "$TARGET_TAG" > NAIVE_VERSION
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add NAIVE_VERSION
           if ! git diff --cached --quiet; then
-            git commit -m "chore: sync klzgrad/naiveproxy to ${{ steps.check.outputs.target }}"
+            git commit -m "chore: sync klzgrad/naiveproxy to ${TARGET_TAG}"
             git push origin HEAD:main
           fi
 
@@ -194,9 +216,10 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ steps.check.outputs.target }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.check.outputs.target }}"
+          TAG="$TARGET_TAG"
           NOTES="Synced official [klzgrad/naiveproxy ${TAG}](https://github.com/klzgrad/naiveproxy/releases/tag/${TAG}) OpenWrt binaries packaged as ready-to-install \`.ipk\` files for \`luci-app-naive-uot\`."
 
           if gh release view "naive-${TAG}" >/dev/null 2>&1; then

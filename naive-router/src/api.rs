@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+const MAX_API_REQ_BYTES: usize = 4096;
+
 #[derive(Serialize)]
 struct StatusResponse {
     version: &'static str,
@@ -52,28 +54,57 @@ pub async fn serve_api(ctx: Arc<RouterContext>) -> io::Result<()> {
     let listener = TcpListener::bind(&ctx.cfg.api.listen).await?;
     eprintln!("[api] listening on http://{}", ctx.cfg.api.listen);
     loop {
-        let (stream, _) = listener.accept().await?;
-        let c = ctx.clone();
-        tokio::spawn(async move {
-            let _ = handle_http_api(c, stream).await;
-        });
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let c = ctx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_http_api(c, stream).await;
+                });
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
 }
 
-async fn handle_http_api(ctx: Arc<RouterContext>, mut stream: TcpStream) -> io::Result<()> {
-    let mut buf = [0u8; 2048];
-    let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "api read timeout"))??;
-    if n == 0 {
+/// Handle a single local HTTP API request (exposed for integration testing).
+pub async fn handle_http_api(ctx: Arc<RouterContext>, mut stream: TcpStream) -> io::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 1024];
+
+    loop {
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_API_REQ_BYTES {
+            break;
+        }
+        let rem = (MAX_API_REQ_BYTES - buf.len()).min(tmp.len());
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp[..rem]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "api read timeout"))??;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    if buf.is_empty() {
         return Ok(());
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+
+    let req = String::from_utf8_lossy(&buf);
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let path_and_query = parts.next().unwrap_or("/");
-    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+    let Some(method) = parts.next() else {
+        return write_json_response(&mut stream, "400 Bad Request", r#"{"error":"bad request"}"#)
+            .await;
+    };
+    let Some(path_and_query) = parts.next() else {
+        return write_json_response(&mut stream, "400 Bad Request", r#"{"error":"bad request"}"#)
+            .await;
+    };
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
 
     let (status_line, body) = match (method, path) {
         ("GET", "/status") => {
@@ -111,10 +142,30 @@ async fn handle_http_api(ctx: Arc<RouterContext>, mut stream: TcpStream) -> io::
             ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
         }
         ("GET", "/test-socks") => {
-            let addr = query_param(query, "addr")
+            let raw_addr = query_param(query, "addr")
                 .unwrap_or_else(|| ctx.upstream.active_socks());
-            let item = probe_socks_tcp(&addr, &ctx.cfg.upstream.probe_host, ctx.cfg.upstream.probe_port).await;
-            ("200 OK", serde_json::to_string(&item).unwrap_or_default())
+            match validate_loopback_socks_addr(&raw_addr) {
+                Ok(sa) => {
+                    let item = probe_socks_tcp(
+                        &sa.to_string(),
+                        &ctx.cfg.upstream.probe_host,
+                        ctx.cfg.upstream.probe_port,
+                    )
+                    .await;
+                    ("200 OK", serde_json::to_string(&item).unwrap_or_default())
+                }
+                Err(msg) => {
+                    let item = ProbeItem {
+                        ok: false,
+                        latency_ms: 0,
+                        detail: msg,
+                    };
+                    (
+                        "400 Bad Request",
+                        serde_json::to_string(&item).unwrap_or_default(),
+                    )
+                }
+            }
         }
         _ => (
             "404 Not Found",
@@ -122,12 +173,38 @@ async fn handle_http_api(ctx: Arc<RouterContext>, mut stream: TcpStream) -> io::
         ),
     };
 
+    write_json_response(&mut stream, status_line, &body).await
+}
+
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    body: &str,
+) -> io::Result<()> {
     let response = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status_line}\r\n\
+         Content-Type: application/json\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await?;
+    let _ = stream.flush().await;
     Ok(())
+}
+
+fn validate_loopback_socks_addr(raw: &str) -> Result<SocketAddr, String> {
+    let sa: SocketAddr = raw
+        .trim()
+        .parse()
+        .map_err(|_| "addr must be a valid loopback ip:port".to_string())?;
+    if !sa.ip().is_loopback() || sa.port() == 0 {
+        return Err("addr must be a loopback address with non-zero port".to_string());
+    }
+    Ok(sa)
 }
 
 async fn run_probes(ctx: &Arc<RouterContext>) -> ProbeResponse {
@@ -167,21 +244,68 @@ async fn probe_direct_cn(so_mark: u32) -> ProbeItem {
 }
 
 async fn probe_socks_tcp(socks: &str, host: &str, port: u16) -> ProbeItem {
+    if host.trim().is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return ProbeItem {
+            ok: false,
+            latency_ms: 0,
+            detail: "invalid probe_host".to_string(),
+        };
+    }
     let t0 = Instant::now();
     let target = TargetAddr::Domain(host.to_string(), port);
     match socks5_connect(socks, &target, Duration::from_secs(6)).await {
         Ok(mut stream) => {
-            let req = format!("HEAD /generate_204 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-            let _ = stream.write_all(req.as_bytes()).await;
-            let mut resp = [0u8; 64];
-            let read_ok = tokio::time::timeout(Duration::from_secs(4), stream.read(&mut resp))
+            if port == 80 {
+                let req = format!(
+                    "HEAD /generate_204 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+                );
+                if let Err(e) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    stream.write_all(req.as_bytes()),
+                )
                 .await
-                .map(|r| r.map(|n| n > 0).unwrap_or(false))
-                .unwrap_or(false);
-            ProbeItem {
-                ok: read_ok,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: format!("{host}:{port} via {socks}"),
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "probe write timeout"))
+                .and_then(|r| r)
+                {
+                    return ProbeItem {
+                        ok: false,
+                        latency_ms: 0,
+                        detail: e.to_string(),
+                    };
+                }
+                let mut resp = [0u8; 64];
+                match tokio::time::timeout(Duration::from_secs(4), stream.read(&mut resp)).await {
+                    Ok(Ok(n)) if n >= 5 && resp[..n].starts_with(b"HTTP/") => ProbeItem {
+                        ok: true,
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        detail: format!("{host}:{port} via {socks}"),
+                    },
+                    Ok(Ok(_)) => ProbeItem {
+                        ok: false,
+                        latency_ms: 0,
+                        detail: "unexpected HTTP probe reply".to_string(),
+                    },
+                    Ok(Err(e)) => ProbeItem {
+                        ok: false,
+                        latency_ms: 0,
+                        detail: e.to_string(),
+                    },
+                    Err(_) => ProbeItem {
+                        ok: false,
+                        latency_ms: 0,
+                        detail: "HTTP probe read timeout".to_string(),
+                    },
+                }
+            } else {
+                ProbeItem {
+                    ok: true,
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    detail: format!("{host}:{port} via {socks}"),
+                }
             }
         }
         Err(e) => ProbeItem {
@@ -202,7 +326,14 @@ async fn probe_proxy_uot(socks: &str, uot_version: u8) -> ProbeItem {
     }
     let t0 = Instant::now();
     let dns_dst = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
-    let mut conn = match UotConn::dial_connected(socks, uot_version, dns_dst.clone(), Duration::from_secs(6)).await {
+    let mut conn = match UotConn::dial_connected(
+        socks,
+        uot_version,
+        dns_dst.clone(),
+        Duration::from_secs(6),
+    )
+    .await
+    {
         Ok(c) => c,
         Err(e) => {
             return ProbeItem {

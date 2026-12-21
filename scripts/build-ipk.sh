@@ -14,15 +14,19 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 mkdir -p "$DIST_DIR"
+rm -f "${DIST_DIR}"/*.ipk "${DIST_DIR}/SHA256SUMS"
 
 # Ensure executables have proper mode bits in repo
-chmod 755 \
+for f in \
 	"${ROOT_DIR}/luci-app-naive-uot/root/etc/init.d/naive-uot" \
 	"${ROOT_DIR}/luci-app-naive-uot/root/etc/hotplug.d/iface/95-naive-uot" \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/share/naive-uot/gen_config.sh" \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/share/naive-uot/firewall.sh" \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/share/naive-uot/updater.sh" \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/libexec/rpcd/naive-uot"
+do
+	[ -f "$f" ] && chmod 755 "$f"
+done
 
 # 1. Cross-compile Rust naive-router for Linux musl targets unless SKIP_BUILD=1
 if [ "$SKIP_BUILD" != "1" ]; then
@@ -42,6 +46,7 @@ fi
 
 # 2. Package deterministic .ipk archives via Python tarfile (POSIX ustar, uid=0/gid=0)
 python3 - "$ROOT_DIR" "$DIST_DIR" "$VERSION" <<'PYEOF'
+import gzip
 import io
 import os
 import sys
@@ -54,24 +59,25 @@ FIXED_MTIME = 1735689600
 def make_tar_gz(entries):
     """entries: list of (arcname, bytes_or_None_for_dir, mode)"""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
-        for arcname, data, mode in entries:
-            ti = tarfile.TarInfo(name=arcname)
-            ti.uid = 0
-            ti.gid = 0
-            ti.uname = "root"
-            ti.gname = "root"
-            ti.mtime = FIXED_MTIME
-            if data is None:
-                ti.type = tarfile.DIRTYPE
-                ti.mode = mode
-                ti.size = 0
-                tf.addfile(ti)
-            else:
-                ti.type = tarfile.REGTYPE
-                ti.mode = mode
-                ti.size = len(data)
-                tf.addfile(ti, io.BytesIO(data))
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=FIXED_MTIME) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for arcname, data, mode in entries:
+                ti = tarfile.TarInfo(name=arcname)
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = "root"
+                ti.gname = "root"
+                ti.mtime = FIXED_MTIME
+                if data is None:
+                    ti.type = tarfile.DIRTYPE
+                    ti.mode = mode
+                    ti.size = 0
+                    tf.addfile(ti)
+                else:
+                    ti.type = tarfile.REGTYPE
+                    ti.mode = mode
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
     return buf.getvalue()
 
 def write_ipk(out_path, control_files, data_entries):
@@ -118,10 +124,16 @@ def collect_tree(src_root, dst_prefix):
                 continue
             full = os.path.join(dirpath, fn)
             st = os.stat(full)
-            mode = 0o755 if (st.st_mode & 0o111) else 0o644
+            arc = "./" + os.path.join(target_dir.lstrip("/"), fn)
+            force_exec = (
+                arc.startswith("./etc/init.d/")
+                or arc.startswith("./etc/hotplug.d/")
+                or arc.startswith("./usr/libexec/rpcd/")
+                or (arc.startswith("./usr/share/naive-uot/") and fn.endswith(".sh"))
+            )
+            mode = 0o755 if (force_exec or (st.st_mode & 0o111)) else 0o644
             with open(full, "rb") as f:
                 data = f.read()
-            arc = "./" + os.path.join(target_dir.lstrip("/"), fn)
             luci_entries.append((arc, data, mode))
 
 collect_tree(os.path.join(root_dir, "luci-app-naive-uot", "root"), "/")
@@ -166,6 +178,7 @@ luci_prerm = b"""#!/bin/sh
 /etc/init.d/naive-uot stop >/dev/null 2>&1 || true
 /etc/init.d/naive-uot disable >/dev/null 2>&1 || true
 sed -i '/naive-uot\\/updater\\.sh/d' /etc/crontabs/root 2>/dev/null || true
+/etc/init.d/cron reload >/dev/null 2>&1 || true
 exit 0
 """
 
@@ -184,15 +197,16 @@ checksums.append((name, sha))
 # --- B. Build naive-router_<ver>_<openwrt_arch>.ipk for each compiled Rust target ---
 arch_matrix = [
     ("x86_64-unknown-linux-musl", ["x86_64"]),
-    ("aarch64-unknown-linux-musl", ["aarch64_generic", "aarch64_cortex-a53", "aarch64_cortex-a72"]),
+    ("aarch64-unknown-linux-musl", ["aarch64_generic", "aarch64_cortex-a53", "aarch64_cortex-a72", "aarch64_cortex-a76"]),
     ("armv7-unknown-linux-musleabihf", ["arm_cortex-a7_neon-vfpv4", "arm_cortex-a9_vfpv3-d16"]),
     ("riscv64gc-unknown-linux-musl", ["riscv64_riscv64"]),
 ]
 
+router_pkgs_built = 0
 for rust_target, owrt_arches in arch_matrix:
     bin_path = os.path.join(root_dir, "naive-router", "target", rust_target, "release", "naive-router")
     if not os.path.isfile(bin_path):
-        print(f"Skipping missing binary: {bin_path}")
+        print(f"WARNING: Skipping missing binary: {bin_path}", file=sys.stderr)
         continue
     with open(bin_path, "rb") as f:
         bin_data = f.read()
@@ -218,6 +232,11 @@ Description: Pure-Rust transparent proxy router (TUN/TProxy, Split DNS, FakeIP, 
             data,
         )
         checksums.append((name, sha))
+        router_pkgs_built += 1
+
+if router_pkgs_built == 0:
+    print("ERROR: No naive-router binaries were found to package!", file=sys.stderr)
+    sys.exit(1)
 
 with open(os.path.join(dist_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
     for name, sha in checksums:

@@ -20,16 +20,25 @@ pub async fn serve_tproxy(ctx: Arc<RouterContext>) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 mod linux_tproxy {
     use crate::inbound::{relay_tcp, RouterContext, UdpRelayPool, UdpReply};
-    use crate::socks5::{set_socket_mark, TargetAddr};
+    use crate::socks5::{normalize_socket_addr, set_socket_mark, TargetAddr};
     use socket2::{Domain, Protocol, Socket, Type};
     use std::io;
     use std::mem;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::os::fd::AsRawFd;
+    use std::ptr;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::io::unix::AsyncFd;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
+
+    /// Properly aligned control-message buffer for `recvmsg` (`cmsghdr` requires pointer/usize alignment).
+    #[repr(C)]
+    union CmsgBuffer {
+        _align: libc::cmsghdr,
+        buf: [u8; 256],
+    }
 
     fn bind_transparent_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
         let domain = match addr {
@@ -111,12 +120,12 @@ mod linux_tproxy {
     }
 
     pub async fn serve_tproxy_linux(ctx: Arc<RouterContext>) -> io::Result<()> {
-        let v4_addr: SocketAddr = ctx
-            .cfg
-            .tproxy
-            .listen_v4
-            .parse()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid tproxy.listen_v4: {e}")))?;
+        let v4_addr: SocketAddr = ctx.cfg.tproxy.listen_v4.parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid tproxy.listen_v4: {e}"),
+            )
+        })?;
 
         let tcp_v4 = bind_transparent_tcp(v4_addr)?;
         let udp_v4 = bind_transparent_udp(v4_addr)?;
@@ -136,13 +145,22 @@ mod linux_tproxy {
         spawn_tproxy_udp_loop(udp_pool.clone(), udp_v4)?;
 
         if ctx.cfg.ipv6 {
-            if let Ok(v6_addr) = ctx.cfg.tproxy.listen_v6.parse::<SocketAddr>() {
-                if let Ok(tcp_v6) = bind_transparent_tcp(v6_addr) {
-                    spawn_tproxy_tcp_loop(ctx.clone(), tcp_v6);
+            match ctx.cfg.tproxy.listen_v6.parse::<SocketAddr>() {
+                Ok(v6_addr) => {
+                    match bind_transparent_tcp(v6_addr) {
+                        Ok(tcp_v6) => spawn_tproxy_tcp_loop(ctx.clone(), tcp_v6),
+                        Err(e) => eprintln!("[tproxy] warning: IPv6 TCP bind {v6_addr} failed: {e}"),
+                    }
+                    match bind_transparent_udp(v6_addr) {
+                        Ok(udp_v6) => {
+                            if let Err(e) = spawn_tproxy_udp_loop(udp_pool.clone(), udp_v6) {
+                                eprintln!("[tproxy] warning: IPv6 UDP loop failed: {e}");
+                            }
+                        }
+                        Err(e) => eprintln!("[tproxy] warning: IPv6 UDP bind {v6_addr} failed: {e}"),
+                    }
                 }
-                if let Ok(udp_v6) = bind_transparent_udp(v6_addr) {
-                    let _ = spawn_tproxy_udp_loop(udp_pool.clone(), udp_v6);
-                }
+                Err(e) => eprintln!("[tproxy] warning: invalid tproxy.listen_v6: {e}"),
             }
         }
 
@@ -157,13 +175,19 @@ mod linux_tproxy {
     fn spawn_tproxy_tcp_loop(ctx: Arc<RouterContext>, listener: TcpListener) {
         tokio::spawn(async move {
             loop {
-                let Ok((stream, peer)) = listener.accept().await else {
-                    continue;
+                let (stream, peer) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
                 };
                 // On Linux TProxy sockets, local_addr() returns the original destination address!
                 let Ok(orig_dst) = stream.local_addr() else {
                     continue;
                 };
+                let peer = normalize_socket_addr(peer);
+                let orig_dst = normalize_socket_addr(orig_dst);
                 let _ = stream.set_nodelay(true);
                 let c = ctx.clone();
                 tokio::spawn(async move {
@@ -174,6 +198,8 @@ mod linux_tproxy {
     }
 
     fn spawn_tproxy_udp_loop(pool: Arc<UdpRelayPool>, sock: Socket) -> io::Result<()> {
+        // SAFETY: `sock` is an exclusively owned, open, non-blocking UDP socket whose
+        // lifetime is managed solely by `AsyncFd`.
         let async_fd = unsafe { AsyncFd::register(sock)? };
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
@@ -181,19 +207,35 @@ mod linux_tproxy {
                 let Ok(mut guard) = async_fd.readable().await else {
                     break;
                 };
-                match recv_tproxy_udp(async_fd.as_raw_fd(), &mut buf) {
-                    Ok((n, peer, orig_dst)) => {
-                        let p = pool.clone();
-                        let data = buf[..n].to_vec();
-                        tokio::spawn(async move {
-                            p.handle_packet(peer, orig_dst, data).await;
-                        });
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        guard.clear_ready();
-                    }
-                    Err(_) => {
-                        guard.clear_ready();
+                // Drain all queued UDP packets until WouldBlock so edge-triggered readiness is never lost
+                loop {
+                    match recv_tproxy_udp(async_fd.as_raw_fd(), &mut buf) {
+                        Ok((n, peer, orig_dst)) => {
+                            let p = pool.clone();
+                            let data = buf[..n].to_vec();
+                            tokio::spawn(async move {
+                                p.handle_packet(peer, orig_dst, data).await;
+                            });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            guard.clear_ready();
+                            break;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                            ) =>
+                        {
+                            // Per-datagram error (e.g. missing ORIGDSTADDR); keep draining queued packets
+                            continue;
+                        }
+                        Err(_) => {
+                            // Clear readiness on persistent OS errors to avoid busy-spinning
+                            guard.clear_ready();
+                            break;
+                        }
                     }
                 }
             }
@@ -207,20 +249,20 @@ mod linux_tproxy {
             iov_base: buf.as_mut_ptr() as *mut libc::c_void,
             iov_len: buf.len(),
         };
-        let mut cmsg_buf = [0u8; 128];
+        let mut cmsg_storage = CmsgBuffer { buf: [0u8; 256] };
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_name = &mut src_storage as *mut _ as *mut libc::c_void;
         msg.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = cmsg_buf.len() as _;
+        msg.msg_control = unsafe { cmsg_storage.buf.as_mut_ptr() } as *mut libc::c_void;
+        msg.msg_controllen = mem::size_of::<CmsgBuffer>() as _;
 
         let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
-        let peer = sockaddr_storage_to_std(&src_storage)
+        let peer = sockaddr_storage_to_std(&src_storage, msg.msg_namelen as usize)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid peer sockaddr"))?;
 
         let mut orig_dst = None;
@@ -229,37 +271,59 @@ mod linux_tproxy {
             while !cmsg.is_null() {
                 let level = (*cmsg).cmsg_level;
                 let ty = (*cmsg).cmsg_type;
+                let clen = (*cmsg).cmsg_len as usize;
                 if level == libc::SOL_IP && ty == libc::IP_ORIGDSTADDR {
-                    let sin = &*(libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in);
-                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    let port = u16::from_be(sin.sin_port);
-                    orig_dst = Some(SocketAddr::new(IpAddr::V4(ip), port));
-                    break;
+                    let min_len = libc::CMSG_LEN(mem::size_of::<libc::sockaddr_in>() as u32) as usize;
+                    if clen >= min_len {
+                        let sin = ptr::read_unaligned(
+                            libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in,
+                        );
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        let port = u16::from_be(sin.sin_port);
+                        orig_dst = Some(SocketAddr::new(IpAddr::V4(ip), port));
+                        break;
+                    }
                 } else if level == libc::SOL_IPV6 && ty == libc::IPV6_ORIGDSTADDR {
-                    let sin6 = &*(libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6);
-                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    let port = u16::from_be(sin6.sin6_port);
-                    orig_dst = Some(SocketAddr::new(IpAddr::V6(ip), port));
-                    break;
+                    let min_len =
+                        libc::CMSG_LEN(mem::size_of::<libc::sockaddr_in6>() as u32) as usize;
+                    if clen >= min_len {
+                        let sin6 = ptr::read_unaligned(
+                            libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6,
+                        );
+                        let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                        let port = u16::from_be(sin6.sin6_port);
+                        orig_dst = Some(normalize_socket_addr(SocketAddr::new(IpAddr::V6(ip), port)));
+                        break;
+                    }
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
         }
         let dst = orig_dst
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing ORIGDSTADDR cmsg"))?;
-        Ok((n as usize, peer, dst))
+        Ok((n as usize, normalize_socket_addr(peer), dst))
     }
 
-    fn sockaddr_storage_to_std(st: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    fn sockaddr_storage_to_std(st: &libc::sockaddr_storage, namelen: usize) -> Option<SocketAddr> {
+        if namelen < mem::size_of::<libc::sa_family_t>() {
+            return None;
+        }
         match st.ss_family as libc::c_int {
             libc::AF_INET => {
-                let sin = unsafe { &*(st as *const _ as *const libc::sockaddr_in) };
+                if namelen < mem::size_of::<libc::sockaddr_in>() {
+                    return None;
+                }
+                let sin = unsafe { ptr::read_unaligned(st as *const _ as *const libc::sockaddr_in) };
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                 let port = u16::from_be(sin.sin_port);
                 Some(SocketAddr::new(IpAddr::V4(ip), port))
             }
             libc::AF_INET6 => {
-                let sin6 = unsafe { &*(st as *const _ as *const libc::sockaddr_in6) };
+                if namelen < mem::size_of::<libc::sockaddr_in6>() {
+                    return None;
+                }
+                let sin6 =
+                    unsafe { ptr::read_unaligned(st as *const _ as *const libc::sockaddr_in6) };
                 let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                 let port = u16::from_be(sin6.sin6_port);
                 Some(SocketAddr::new(IpAddr::V6(ip), port))
@@ -268,13 +332,30 @@ mod linux_tproxy {
         }
     }
 
-    fn send_tproxy_udp_reply(src: SocketAddr, dst: SocketAddr, payload: &[u8], so_mark: u32) -> io::Result<()> {
+    fn send_tproxy_udp_reply(
+        src: SocketAddr,
+        dst: SocketAddr,
+        payload: &[u8],
+        so_mark: u32,
+    ) -> io::Result<()> {
+        let src = normalize_socket_addr(src);
+        let dst = normalize_socket_addr(dst);
+        if src.is_ipv4() != dst.is_ipv4() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TProxy UDP reply address family mismatch",
+            ));
+        }
         let domain = match src {
             SocketAddr::V4(_) => Domain::IPV4,
             SocketAddr::V6(_) => Domain::IPV6,
         };
         let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         sock.set_reuse_address(true)?;
+        let _ = sock.set_reuse_port(true);
+        if src.is_ipv6() {
+            let _ = sock.set_only_v6(true);
+        }
         set_ip_transparent(sock.as_raw_fd(), src.is_ipv6())?;
         set_socket_mark(&sock, so_mark)?;
         sock.bind(&src.into())?;

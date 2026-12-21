@@ -84,17 +84,30 @@ pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
             break;
         }
         if ext_type == 0x0000 {
-            // server_name extension: list_len(2) + name_type(1)=0 + name_len(2) + name
+            // server_name extension (RFC 6066): list_len(2) + entries[name_type(1) + name_len(2) + name]
             let ext = &body[pos..pos + ext_len];
-            if ext.len() >= 5 && ext[2] == 0x00 {
-                let name_len = u16::from_be_bytes([ext[3], ext[4]]) as usize;
-                if ext.len() >= 5 + name_len && name_len > 0 {
-                    let sni = std::str::from_utf8(&ext[5..5 + name_len]).ok()?;
+            if ext.len() < 2 {
+                return None;
+            }
+            let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+            let list_end = ext.len().min(2 + list_len);
+            let mut lpos = 2usize;
+            while lpos + 3 <= list_end {
+                let name_type = ext[lpos];
+                let name_len = u16::from_be_bytes([ext[lpos + 1], ext[lpos + 2]]) as usize;
+                lpos += 3;
+                if lpos + name_len > list_end {
+                    break;
+                }
+                if name_type == 0x00 && name_len > 0 {
+                    let sni = std::str::from_utf8(&ext[lpos..lpos + name_len]).ok()?;
                     let cleaned = sni.trim().trim_end_matches('.').to_ascii_lowercase();
                     if is_valid_domain(&cleaned) {
                         return Some(cleaned);
                     }
+                    return None;
                 }
+                lpos += name_len;
             }
             return None;
         }
@@ -118,7 +131,13 @@ pub fn sniff_http_host(data: &[u8]) -> Option<String> {
     if !METHODS.iter().any(|m| data.starts_with(m)) {
         return None;
     }
-    let text = std::str::from_utf8(data).ok()?;
+    // Only inspect header bytes (before \r\n\r\n) so binary POST bodies don't fail UTF-8 decoding
+    let header_slice = data
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|idx| &data[..idx])
+        .unwrap_or_else(|| &data[..data.len().min(4096)]);
+    let text = String::from_utf8_lossy(header_slice);
     for line in text.lines().skip(1) {
         if line.is_empty() {
             break;
@@ -142,9 +161,18 @@ pub fn sniff_http_host(data: &[u8]) -> Option<String> {
 }
 
 fn is_valid_domain(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 253
-        && s.contains('.')
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    if s.is_empty() || s.len() > 253 || !s.contains('.') {
+        return false;
+    }
+    // Reject IPv4/IPv6 literals (especially FakeIP 198.18.0.0/15!)
+    if s.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    s.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }

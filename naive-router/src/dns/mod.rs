@@ -2,25 +2,30 @@ pub mod fakeip;
 pub mod wire;
 
 use crate::config::{DnsConfig, DnsMode};
+use crate::router::ip_radix::is_private_or_reserved;
 use crate::router::{Action, RuleEngine};
-use crate::socks5::{bind_direct_udp, socks5_connect, TargetAddr};
-use fakeip::{FakeIpPool, RealIpCache};
+use crate::socks5::{bind_direct_udp, normalize_socket_addr, socks5_connect, TargetAddr};
+use fakeip::{is_rfc2544_benchmark, FakeIpPool, RealIpCache};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::task::JoinSet;
 use wire::{
     build_empty_noerror, build_ip_response, build_nxdomain, build_query, extract_answer_ips,
-    parse_question, QTYPE_A, QTYPE_AAAA,
+    extract_min_ttl, parse_question, QTYPE_A, QTYPE_AAAA,
 };
 
 struct CachedReply {
     payload: Vec<u8>,
     expires_at: Instant,
 }
+
+type CacheKey = (String, u16, u16);
 
 pub struct SplitDnsService {
     cfg: DnsConfig,
@@ -29,7 +34,8 @@ pub struct SplitDnsService {
     upstream_socks: Arc<dyn Fn() -> String + Send + Sync>,
     pub fakeip: Arc<FakeIpPool>,
     pub realip_cache: Arc<RealIpCache>,
-    resp_cache: RwLock<HashMap<(String, u16), CachedReply>>,
+    resp_cache: RwLock<HashMap<CacheKey, CachedReply>>,
+    next_txid: AtomicU16,
 }
 
 impl SplitDnsService {
@@ -49,11 +55,22 @@ impl SplitDnsService {
             fakeip,
             realip_cache,
             resp_cache: RwLock::new(HashMap::new()),
+            next_txid: AtomicU16::new(0x4200),
         })
     }
 
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
         self.cfg.mode == DnsMode::Fakeip && self.fakeip.is_fake_ip(ip)
+    }
+
+    /// Returns true if `ip` belongs to the FakeIP pool OR RFC 2544 `198.18.0.0/15`,
+    /// regardless of current DNS mode. Must NEVER be forwarded raw to upstream `naive` / UoT.
+    pub fn is_blocked_fakeip_leak(&self, ip: IpAddr) -> bool {
+        is_rfc2544_benchmark(ip) || (self.cfg.mode == DnsMode::Fakeip && self.fakeip.is_fake_ip(ip))
+    }
+
+    pub fn clear_cache(&self) {
+        self.resp_cache.write().unwrap().clear();
     }
 
     /// Reverse lookup an IP to a domain name (FakeIP pool first, then RealIP cache).
@@ -64,23 +81,57 @@ impl SplitDnsService {
         self.realip_cache.lookup(ip)
     }
 
+    fn alloc_txid(&self) -> u16 {
+        self.next_txid.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
     /// Resolve a domain remotely via `naive` TCP DNS (used to prevent leaking FakeIP into UoT UDP).
     pub async fn resolve_remote_ip(&self, domain: &str, prefer_v6: bool) -> Option<IpAddr> {
         let qtype = if prefer_v6 { QTYPE_AAAA } else { QTYPE_A };
-        let req = build_query(0x4242, domain, qtype);
-        let resp = self.query_remote_tcp(&req).await.ok()?;
-        let ips = extract_answer_ips(&resp);
-        if let Some(ip) = ips.first().copied() {
-            self.realip_cache.insert(ip, domain);
-            return Some(ip);
+        let req = build_query(self.alloc_txid(), domain, qtype);
+        if let Ok(resp) = self.query_remote_tcp(&req).await {
+            for ip in extract_answer_ips(&resp) {
+                if !is_private_or_reserved(ip) && !self.is_blocked_fakeip_leak(ip) {
+                    self.realip_cache.insert(ip, domain);
+                    return Some(ip);
+                }
+            }
         }
         if prefer_v6 {
-            let req4 = build_query(0x4243, domain, QTYPE_A);
-            let resp4 = self.query_remote_tcp(&req4).await.ok()?;
-            let ips4 = extract_answer_ips(&resp4);
-            if let Some(ip) = ips4.first().copied() {
-                self.realip_cache.insert(ip, domain);
-                return Some(ip);
+            let req4 = build_query(self.alloc_txid(), domain, QTYPE_A);
+            if let Ok(resp4) = self.query_remote_tcp(&req4).await {
+                for ip in extract_answer_ips(&resp4) {
+                    if !is_private_or_reserved(ip) && !self.is_blocked_fakeip_leak(ip) {
+                        self.realip_cache.insert(ip, domain);
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a domain directly via CN UDP DNS (with `SO_MARK`) to avoid looping through local FakeIP DNS.
+    pub async fn resolve_direct_ip(&self, domain: &str, prefer_v6: bool) -> Option<IpAddr> {
+        let qtype = if prefer_v6 { QTYPE_AAAA } else { QTYPE_A };
+        let req = build_query(self.alloc_txid(), domain, qtype);
+        if let Ok(resp) = self.query_cn_udp(&req).await {
+            for ip in extract_answer_ips(&resp) {
+                if !self.is_blocked_fakeip_leak(ip) {
+                    self.realip_cache.insert(ip, domain);
+                    return Some(ip);
+                }
+            }
+        }
+        if prefer_v6 {
+            let req4 = build_query(self.alloc_txid(), domain, QTYPE_A);
+            if let Ok(resp4) = self.query_cn_udp(&req4).await {
+                for ip in extract_answer_ips(&resp4) {
+                    if !self.is_blocked_fakeip_leak(ip) {
+                        self.realip_cache.insert(ip, domain);
+                        return Some(ip);
+                    }
+                }
             }
         }
         None
@@ -120,7 +171,7 @@ impl SplitDnsService {
         }
 
         // 4. Response cache check
-        let cache_key = (q.name.clone(), q.qtype);
+        let cache_key = (q.name.clone(), q.qtype, q.qclass);
         if let Some(mut cached) = self.get_cached(&cache_key) {
             if cached.len() >= 2 {
                 cached[0] = req[0];
@@ -138,13 +189,25 @@ impl SplitDnsService {
 
         // Record resolved real IPs into reverse lookup cache
         for ip in extract_answer_ips(&resp) {
-            self.realip_cache.insert(ip, &q.name);
+            if !self.is_blocked_fakeip_leak(ip) {
+                self.realip_cache.insert(ip, &q.name);
+            }
         }
-        self.put_cached(cache_key, resp.clone());
+
+        // Only cache non-truncated NOERROR (0) and NXDOMAIN (3) responses — never cache SERVFAIL/REFUSED
+        if resp.len() >= 12 && (resp[2] & 0x80) != 0 && (resp[2] & 0x02) == 0 {
+            let rcode = resp[3] & 0x0f;
+            if rcode == 0 {
+                let ttl = extract_min_ttl(&resp).unwrap_or(120).clamp(10, 300) as u64;
+                self.put_cached(cache_key, resp.clone(), Duration::from_secs(ttl));
+            } else if rcode == 3 {
+                self.put_cached(cache_key, resp.clone(), Duration::from_secs(30));
+            }
+        }
         Ok(resp)
     }
 
-    fn get_cached(&self, key: &(String, u16)) -> Option<Vec<u8>> {
+    fn get_cached(&self, key: &CacheKey) -> Option<Vec<u8>> {
         let now = Instant::now();
         let cache = self.resp_cache.read().unwrap();
         cache.get(key).and_then(|entry| {
@@ -156,7 +219,7 @@ impl SplitDnsService {
         })
     }
 
-    fn put_cached(&self, key: (String, u16), payload: Vec<u8>) {
+    fn put_cached(&self, key: CacheKey, payload: Vec<u8>, ttl: Duration) {
         if self.cfg.cache_size == 0 {
             return;
         }
@@ -172,44 +235,58 @@ impl SplitDnsService {
             key,
             CachedReply {
                 payload,
-                expires_at: now + Duration::from_secs(120),
+                expires_at: now + ttl,
             },
         );
     }
 
+    /// Concurrently race all configured CN DNS servers over direct `SO_MARK` UDP sockets,
+    /// returning the first valid TXID-matched response and cancelling remaining queries.
     async fn query_cn_udp(&self, req: &[u8]) -> io::Result<Vec<u8>> {
-        let mut last_err = io::Error::new(io::ErrorKind::Other, "no CN DNS server configured");
-        for srv in &self.cfg.cn_servers {
-            let Ok(addr) = normalize_dns_addr(srv) else {
-                continue;
-            };
-            let sock = match bind_direct_udp(addr.is_ipv6(), self.so_mark) {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-            if let Err(e) = sock.send_to(req, addr).await {
-                last_err = e;
-                continue;
-            }
-            let mut buf = vec![0u8; 4096];
-            match tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await {
-                Ok(Ok((n, _))) => {
-                    buf.truncate(n);
-                    return Ok(buf);
+        if req.len() < 12 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS query too short"));
+        }
+        let addrs: Vec<SocketAddr> = self
+            .cfg
+            .cn_servers
+            .iter()
+            .filter_map(|s| normalize_dns_addr(s).ok())
+            .collect();
+        if addrs.is_empty() {
+            return Err(io::Error::other("no CN DNS server configured"));
+        }
+
+        if addrs.len() == 1 {
+            return query_single_udp_dns(addrs[0], req, self.so_mark).await;
+        }
+
+        let mut set = JoinSet::new();
+        for addr in addrs {
+            let payload = req.to_vec();
+            let mark = self.so_mark;
+            set.spawn(async move { query_single_udp_dns(addr, &payload, mark).await });
+        }
+
+        let mut last_err = io::Error::other("all CN DNS queries failed");
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(resp)) => {
+                    set.abort_all();
+                    return Ok(resp);
                 }
                 Ok(Err(e)) => last_err = e,
-                Err(_) => last_err = io::Error::new(io::ErrorKind::TimedOut, "CN DNS timeout"),
+                Err(e) => last_err = io::Error::other(e.to_string()),
             }
         }
         Err(last_err)
     }
 
     async fn query_remote_tcp(&self, req: &[u8]) -> io::Result<Vec<u8>> {
+        if req.len() < 12 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS query too short"));
+        }
         let proxy_addr = (self.upstream_socks)();
-        let mut last_err = io::Error::new(io::ErrorKind::Other, "no remote DNS server configured");
+        let mut last_err = io::Error::other("no remote DNS server configured");
         for srv in &self.cfg.remote_servers {
             let Ok(addr) = normalize_dns_addr(srv) else {
                 continue;
@@ -231,43 +308,94 @@ impl SplitDnsService {
         let self_tcp = self.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = tcp.accept().await else {
-                    continue;
-                };
-                let svc = self_tcp.clone();
-                tokio::spawn(async move {
-                    let _ = handle_tcp_dns_client(svc, stream).await;
-                });
+                match tcp.accept().await {
+                    Ok((stream, _)) => {
+                        let svc = self_tcp.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_tcp_dns_client(svc, stream).await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
             }
         });
 
         let mut buf = vec![0u8; 4096];
         loop {
-            let (n, peer) = udp.recv_from(&mut buf).await?;
-            let req = buf[..n].to_vec();
-            let svc = self.clone();
-            let sock = udp.clone();
-            tokio::spawn(async move {
-                if let Ok(resp) = svc.handle_query(&req).await {
-                    let _ = sock.send_to(&resp, peer).await;
+            match udp.recv_from(&mut buf).await {
+                Ok((n, peer)) => {
+                    let req = buf[..n].to_vec();
+                    let svc = self.clone();
+                    let sock = udp.clone();
+                    tokio::spawn(async move {
+                        if let Ok(resp) = svc.handle_query(&req).await {
+                            let _ = sock.send_to(&resp, peer).await;
+                        }
+                    });
                 }
-            });
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
         }
     }
 }
 
-async fn handle_tcp_dns_client(svc: Arc<SplitDnsService>, mut stream: TcpStream) -> io::Result<()> {
-    let mut len_b = [0u8; 2];
-    stream.read_exact(&mut len_b).await?;
-    let len = u16::from_be_bytes(len_b) as usize;
-    if len == 0 || len > 4096 {
-        return Ok(());
+async fn query_single_udp_dns(addr: SocketAddr, req: &[u8], so_mark: u32) -> io::Result<Vec<u8>> {
+    let addr = normalize_socket_addr(addr);
+    let sock = bind_direct_udp(addr.is_ipv6(), so_mark)?;
+    sock.send_to(req, addr).await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let (n, from) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "CN DNS timeout"))??;
+        let from = normalize_socket_addr(from);
+        if from != addr {
+            continue;
+        }
+        // Validate RFC 1035 header, QR=1 response bit, and TXID match
+        if n < 12 || (buf[2] & 0x80) == 0 || buf[0] != req[0] || buf[1] != req[1] {
+            continue;
+        }
+        buf.truncate(n);
+        return Ok(buf);
     }
-    let mut req = vec![0u8; len];
-    stream.read_exact(&mut req).await?;
-    let resp = svc.handle_query(&req).await?;
-    stream.write_all(&(resp.len() as u16).to_be_bytes()).await?;
-    stream.write_all(&resp).await?;
+}
+
+async fn handle_tcp_dns_client(svc: Arc<SplitDnsService>, mut stream: TcpStream) -> io::Result<()> {
+    // Support up to 16 sequential RFC 7766 DNS queries per TCP connection with 5s idle timeout
+    for _ in 0..16 {
+        let mut len_b = [0u8; 2];
+        match tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_b)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Ok(()),
+        }
+        let len = u16::from_be_bytes(len_b) as usize;
+        if !(12..=4096).contains(&len) {
+            return Ok(());
+        }
+        let mut req = vec![0u8; len];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut req))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP DNS read timeout"))??;
+        let resp = svc.handle_query(&req).await?;
+        if resp.len() > u16::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS response too large"));
+        }
+        let mut framed = Vec::with_capacity(2 + resp.len());
+        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&resp);
+        tokio::time::timeout(Duration::from_secs(5), stream.write_all(&framed))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP DNS write timeout"))??;
+    }
     Ok(())
 }
 
@@ -276,30 +404,47 @@ async fn query_dns_over_socks5_tcp(
     dns_target: &TargetAddr,
     req: &[u8],
 ) -> io::Result<Vec<u8>> {
+    if req.len() > u16::MAX as usize {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS query too large"));
+    }
     let mut stream = socks5_connect(proxy_addr, dns_target, Duration::from_secs(4)).await?;
     let mut framed = Vec::with_capacity(2 + req.len());
     framed.extend_from_slice(&(req.len() as u16).to_be_bytes());
     framed.extend_from_slice(req);
-    stream.write_all(&framed).await?;
+    tokio::time::timeout(Duration::from_secs(4), stream.write_all(&framed))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "remote DNS TCP write timeout"))??;
 
     let mut len_b = [0u8; 2];
     tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut len_b))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "remote DNS TCP timeout"))??;
     let resp_len = u16::from_be_bytes(len_b) as usize;
+    if !(12..=16384).contains(&resp_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid remote DNS TCP length: {resp_len}"),
+        ));
+    }
     let mut resp = vec![0u8; resp_len];
     tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut resp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "remote DNS TCP read timeout"))??;
+    if (resp[2] & 0x80) == 0 || resp[0] != req[0] || resp[1] != req[1] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "remote DNS TCP TXID or QR mismatch",
+        ));
+    }
     Ok(resp)
 }
 
 fn normalize_dns_addr(raw: &str) -> Result<SocketAddr, String> {
     if let Ok(sa) = raw.parse::<SocketAddr>() {
-        return Ok(sa);
+        return Ok(normalize_socket_addr(sa));
     }
     if let Ok(ip) = raw.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, 53));
+        return Ok(normalize_socket_addr(SocketAddr::new(ip, 53)));
     }
     Err(format!("invalid DNS address: {raw}"))
 }

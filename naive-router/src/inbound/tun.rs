@@ -5,87 +5,32 @@ use crate::inbound::RouterContext;
 use std::io;
 use std::sync::Arc;
 
-#[cfg(not(target_os = "linux"))]
-pub async fn serve_tun(_ctx: Arc<RouterContext>) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "TUN inbound is only supported on Linux/OpenWrt",
-    ))
-}
-
-#[cfg(target_os = "linux")]
-pub async fn serve_tun(ctx: Arc<RouterContext>) -> io::Result<()> {
-    linux_tun::serve_tun_linux(ctx).await
-}
-
-#[cfg(target_os = "linux")]
-mod linux_tun {
-    use crate::inbound::{relay_tcp, RouterContext, UdpRelayPool, UdpReply};
-    use crate::socks5::TargetAddr;
+/// Platform-independent userspace TUN TCP/UDP stack and packet helpers (also unit-tested on macOS/Linux).
+pub mod stack {
+    use crate::socks5::normalize_socket_addr;
     use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
     use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
     use smoltcp::socket::tcp::{self, State as TcpState};
-    use smoltcp::time::Instant as SmolInstant;
-    use smoltcp::wire::{
-        HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address,
-    };
+    use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
+    use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
     use std::collections::{HashMap, VecDeque};
-    use std::fs::OpenOptions;
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use std::os::fd::AsRawFd;
-    use std::sync::Arc;
-    use std::time::Duration;
-    use tokio::io::unix::AsyncFd;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-    use tokio::sync::mpsc;
+    use tokio::sync::Notify;
 
-    const IFF_TUN: libc::c_short = 0x0001;
-    const IFF_NO_PI: libc::c_short = 0x1000;
-    const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
-
-    #[repr(C)]
-    struct IfReq {
-        ifr_name: [libc::c_char; libc::IFNAMSIZ],
-        ifr_flags: libc::c_short,
-        _pad: [u8; 22],
-    }
-
-    fn open_tun_device(name: &str) -> io::Result<std::fs::File> {
-        let file = OpenOptions::new().read(true).write(true).open("/dev/net/tun")?;
-        let mut req = IfReq {
-            ifr_name: [0; libc::IFNAMSIZ],
-            ifr_flags: IFF_TUN | IFF_NO_PI,
-            _pad: [0; 22],
-        };
-        let bytes = name.as_bytes();
-        let copy_len = bytes.len().min(libc::IFNAMSIZ - 1);
-        for i in 0..copy_len {
-            req.ifr_name[i] = bytes[i] as libc::c_char;
-        }
-        let ret = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) };
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Set non-blocking
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(file)
-    }
-
-    struct TunBridgeDevice {
-        mtu: usize,
-        rx_queue: VecDeque<Vec<u8>>,
-        tx_queue: VecDeque<Vec<u8>>,
+    pub struct TunBridgeDevice {
+        pub mtu: usize,
+        pub rx_queue: VecDeque<Vec<u8>>,
+        pub tx_queue: VecDeque<Vec<u8>>,
     }
 
     impl TunBridgeDevice {
-        fn new(mtu: usize) -> Self {
+        pub fn new(mtu: usize) -> Self {
             Self {
                 mtu,
                 rx_queue: VecDeque::with_capacity(256),
@@ -94,7 +39,7 @@ mod linux_tun {
         }
     }
 
-    struct BufRxToken(Vec<u8>);
+    pub struct BufRxToken(Vec<u8>);
     impl RxToken for BufRxToken {
         fn consume<R, F>(self, f: F) -> R
         where
@@ -104,7 +49,7 @@ mod linux_tun {
         }
     }
 
-    struct BufTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+    pub struct BufTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
     impl<'a> TxToken for BufTxToken<'a> {
         fn consume<R, F>(self, len: usize, f: F) -> R
         where
@@ -121,7 +66,10 @@ mod linux_tun {
         type RxToken<'a> = BufRxToken where Self: 'a;
         type TxToken<'a> = BufTxToken<'a> where Self: 'a;
 
-        fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        fn receive(
+            &mut self,
+            _timestamp: SmolInstant,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
             let pkt = self.rx_queue.pop_front()?;
             Some((BufRxToken(pkt), BufTxToken(&mut self.tx_queue)))
         }
@@ -138,302 +86,471 @@ mod linux_tun {
         }
     }
 
-    /// Virtual AsyncRead/AsyncWrite stream bridging a smoltcp TCP socket to Tokio `relay_tcp`.
-    struct VirtualTcpStream {
-        rx: mpsc::Receiver<Vec<u8>>,
-        tx: mpsc::Sender<Vec<u8>>,
-        pending_read: Vec<u8>,
-        read_offset: usize,
+    /// Shared bounded bidirectional buffer between a `smoltcp` TCP socket and Tokio `VirtualTcpStream`.
+    /// Properly registers wakers on backpressure (NEVER returns `Ok(0)` from `poll_write`!)
+    /// and propagates TCP half-close (FIN) in both directions.
+    pub struct TcpBridgeShared {
+        pub to_app: VecDeque<u8>,
+        pub to_app_eof: bool,
+        pub to_app_closed: bool,
+        pub app_read_waker: Option<Waker>,
+
+        pub from_app: VecDeque<u8>,
+        pub from_app_shutdown: bool,
+        pub smol_closed: bool,
+        pub app_write_waker: Option<Waker>,
+
+        pub max_buf: usize,
+    }
+
+    impl TcpBridgeShared {
+        pub fn new(max_buf: usize) -> Self {
+            Self {
+                to_app: VecDeque::new(),
+                to_app_eof: false,
+                to_app_closed: false,
+                app_read_waker: None,
+                from_app: VecDeque::new(),
+                from_app_shutdown: false,
+                smol_closed: false,
+                app_write_waker: None,
+                max_buf: max_buf.max(1024),
+            }
+        }
+    }
+
+    /// Virtual `AsyncRead`/`AsyncWrite` stream bridging a `smoltcp` TCP socket to Tokio `relay_tcp`.
+    pub struct VirtualTcpStream {
+        shared: Arc<Mutex<TcpBridgeShared>>,
+        tun_notify: Arc<Notify>,
+    }
+
+    impl VirtualTcpStream {
+        pub fn new(shared: Arc<Mutex<TcpBridgeShared>>, tun_notify: Arc<Notify>) -> Self {
+            Self { shared, tun_notify }
+        }
+    }
+
+    impl Drop for VirtualTcpStream {
+        fn drop(&mut self) {
+            {
+                let mut st = self.shared.lock().unwrap();
+                st.to_app_closed = true;
+                st.from_app_shutdown = true;
+                st.to_app.clear();
+                st.app_read_waker = None;
+                st.app_write_waker = None;
+            }
+            self.tun_notify.notify_one();
+        }
     }
 
     impl AsyncRead for VirtualTcpStream {
         fn poll_read(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
-        ) -> std::task::Poll<io::Result<()>> {
-            if self.read_offset < self.pending_read.len() {
-                let avail = &self.pending_read[self.read_offset..];
-                let n = avail.len().min(buf.remaining());
-                buf.put_slice(&avail[..n]);
-                self.read_offset += n;
-                if self.read_offset >= self.pending_read.len() {
-                    self.pending_read.clear();
-                    self.read_offset = 0;
-                }
-                return std::task::Poll::Ready(Ok(()));
+        ) -> Poll<io::Result<()>> {
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
             }
-            match self.rx.poll_recv(cx) {
-                std::task::Poll::Ready(Some(chunk)) => {
-                    let n = chunk.len().min(buf.remaining());
-                    buf.put_slice(&chunk[..n]);
-                    if n < chunk.len() {
-                        self.pending_read = chunk;
-                        self.read_offset = n;
+            let mut notify_tun = false;
+            let poll = {
+                let mut st = self.shared.lock().unwrap();
+                if !st.to_app.is_empty() {
+                    let mut remaining = buf.remaining();
+                    while remaining > 0 && !st.to_app.is_empty() {
+                        let (s1, _) = st.to_app.as_slices();
+                        let n = s1.len().min(remaining);
+                        buf.put_slice(&s1[..n]);
+                        st.to_app.drain(..n);
+                        remaining -= n;
                     }
-                    std::task::Poll::Ready(Ok(()))
+                    notify_tun = true;
+                    Poll::Ready(Ok(()))
+                } else if st.to_app_eof || st.smol_closed {
+                    Poll::Ready(Ok(()))
+                } else {
+                    st.app_read_waker = Some(cx.waker().clone());
+                    Poll::Pending
                 }
-                std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
-                std::task::Poll::Pending => std::task::Poll::Pending,
+            };
+            if notify_tun {
+                self.tun_notify.notify_one();
             }
+            poll
         }
     }
 
     impl AsyncWrite for VirtualTcpStream {
         fn poll_write(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
             buf: &[u8],
-        ) -> std::task::Poll<io::Result<usize>> {
+        ) -> Poll<io::Result<usize>> {
             if buf.is_empty() {
-                return std::task::Poll::Ready(Ok(0));
+                return Poll::Ready(Ok(0));
             }
-            match self.tx.try_send(buf.to_vec()) {
-                Ok(()) => std::task::Poll::Ready(Ok(buf.len())),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Yield backpressure gently
-                    std::task::Poll::Ready(Ok(0))
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    std::task::Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "TUN socket closed")))
-                }
-            }
-        }
-
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-
-    struct TcpBridgeEntry {
-        to_app: mpsc::Sender<Vec<u8>>,
-        from_app: mpsc::Receiver<Vec<u8>>,
-        write_buf: VecDeque<u8>,
-        app_closed: bool,
-    }
-
-    pub async fn serve_tun_linux(ctx: Arc<RouterContext>) -> io::Result<()> {
-        let tun_file = open_tun_device(&ctx.cfg.tun.name)?;
-        let mtu = ctx.cfg.tun.mtu;
-        let tun_fd = unsafe { AsyncFd::register(tun_file)? };
-
-        let mut dev = TunBridgeDevice::new(mtu);
-        let mut iface_cfg = Config::new(HardwareAddress::Ip);
-        iface_cfg.random_seed = 0x4e61_6976_6555_6f54;
-        let mut iface = Interface::new(iface_cfg, &mut dev, SmolInstant::now());
-        iface.set_any_ip(true);
-        iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::new(IpAddress::v4(172, 19, 0, 1), 30));
-            let _ = addrs.push(IpCidr::new(
-                IpAddress::Ipv6(Ipv6Address::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1)),
-                126,
-            ));
-        });
-        let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(172, 19, 0, 2));
-        let _ = iface.routes_mut().add_default_ipv6_route(Ipv6Address::new(
-            0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2,
-        ));
-
-        let mut sockets = SocketSet::new(vec![]);
-        let mut tcp_bridges: HashMap<SocketHandle, TcpBridgeEntry> = HashMap::new();
-        let mut active_tuples: HashMap<(SocketAddr, SocketAddr), SocketHandle> = HashMap::new();
-
-        let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpReply>(256);
-        let udp_pool = UdpRelayPool::new(ctx.clone(), udp_reply_tx);
-
-        let tcp_buf_size = if ctx.cfg.low_mem_mode { 16384 } else { 65535 };
-        let mut pkt_buf = vec![0u8; mtu + 128];
-        let mut tick = tokio::time::interval(Duration::from_millis(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        eprintln!(
-            "[tun] started interface {} (mtu={}, ipv6={})",
-            ctx.cfg.tun.name, mtu, ctx.cfg.ipv6
-        );
-
-        loop {
-            // 1. Drain UDP replies into TUN tx queue
-            while let Ok(reply) = udp_reply_rx.try_recv() {
-                if let Some(ip_pkt) = build_udp_ip_packet(reply.src, reply.dst, &reply.payload) {
-                    dev.tx_queue.push_back(ip_pkt);
-                }
-            }
-
-            // 2. Read available packets from /dev/net/tun without blocking
-            let mut got_tun = false;
-            loop {
-                let n = unsafe {
-                    libc::read(
-                        tun_fd.as_raw_fd(),
-                        pkt_buf.as_mut_ptr() as *mut libc::c_void,
-                        pkt_buf.len(),
-                    )
-                };
-                if n > 0 {
-                    got_tun = true;
-                    let pkt = &pkt_buf[..n as usize];
-                    match inspect_ip_packet(pkt) {
-                        Some(IpPacketInfo::Udp { src, dst, payload }) => {
-                            let pool = udp_pool.clone();
-                            let data = payload.to_vec();
-                            tokio::spawn(async move {
-                                pool.handle_packet(src, dst, data).await;
-                            });
-                        }
-                        Some(IpPacketInfo::TcpSyn { src, dst }) => {
-                            if !active_tuples.contains_key(&(src, dst)) {
-                                let rx_buf = tcp::SocketBuffer::new(vec![0u8; tcp_buf_size]);
-                                let tx_buf = tcp::SocketBuffer::new(vec![0u8; tcp_buf_size]);
-                                let mut sock = tcp::Socket::new(rx_buf, tx_buf);
-                                sock.set_nagle_enabled(false);
-                                let listen_ep = IpListenEndpoint {
-                                    addr: Some(to_smol_ip(dst.ip())),
-                                    port: dst.port(),
-                                };
-                                if sock.listen(listen_ep).is_ok() {
-                                    let handle = sockets.add(sock);
-                                    let (to_app_tx, to_app_rx) = mpsc::channel::<Vec<u8>>(64);
-                                    let (from_app_tx, from_app_rx) = mpsc::channel::<Vec<u8>>(64);
-                                    tcp_bridges.insert(
-                                        handle,
-                                        TcpBridgeEntry {
-                                            to_app: to_app_tx,
-                                            from_app: from_app_rx,
-                                            write_buf: VecDeque::new(),
-                                            app_closed: false,
-                                        },
-                                    );
-                                    active_tuples.insert((src, dst), handle);
-                                    let vstream = VirtualTcpStream {
-                                        rx: to_app_rx,
-                                        tx: from_app_tx,
-                                        pending_read: Vec::new(),
-                                        read_offset: 0,
-                                    };
-                                    let c = ctx.clone();
-                                    tokio::spawn(async move {
-                                        let _ = relay_tcp(
-                                            c,
-                                            Some(src.ip()),
-                                            TargetAddr::Ip(dst),
-                                            vstream,
-                                            Vec::new(),
-                                        )
-                                        .await;
-                                    });
-                                }
-                            }
-                            dev.rx_queue.push_back(pkt.to_vec());
-                        }
-                        Some(IpPacketInfo::TcpOther) => {
-                            dev.rx_queue.push_back(pkt.to_vec());
-                        }
-                        None => {}
-                    }
+            let mut notify_tun = false;
+            let poll = {
+                let mut st = self.shared.lock().unwrap();
+                if st.smol_closed || st.from_app_shutdown {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "TUN TCP socket closed",
+                    )))
                 } else {
-                    break;
+                    let avail = st.max_buf.saturating_sub(st.from_app.len());
+                    if avail == 0 {
+                        st.app_write_waker = Some(cx.waker().clone());
+                        notify_tun = true;
+                        Poll::Pending
+                    } else {
+                        let n = buf.len().min(avail);
+                        st.from_app.extend(&buf[..n]);
+                        notify_tun = true;
+                        Poll::Ready(Ok(n))
+                    }
                 }
+            };
+            if notify_tun {
+                self.tun_notify.notify_one();
+            }
+            poll
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.tun_notify.notify_one();
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            {
+                let mut st = self.shared.lock().unwrap();
+                st.from_app_shutdown = true;
+            }
+            self.tun_notify.notify_one();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Outcome of ingesting a single raw IP packet into `TunStack`.
+    pub enum IngestEvent {
+        None,
+        Udp {
+            src: SocketAddr,
+            dst: SocketAddr,
+            payload: Vec<u8>,
+        },
+        NewTcp {
+            src: SocketAddr,
+            dst: SocketAddr,
+            stream: VirtualTcpStream,
+        },
+    }
+
+    /// Self-contained userspace `smoltcp` TCP stack driver over IP packets.
+    pub struct TunStack {
+        pub dev: TunBridgeDevice,
+        iface: Interface,
+        sockets: SocketSet<'static>,
+        tcp_bridges: HashMap<SocketHandle, Arc<Mutex<TcpBridgeShared>>>,
+        active_tuples: HashMap<(SocketAddr, SocketAddr), SocketHandle>,
+        pub tun_notify: Arc<Notify>,
+        tcp_buf_size: usize,
+        ipv6_enabled: bool,
+    }
+
+    impl TunStack {
+        pub fn new(
+            mtu: usize,
+            ipv4_cidr: &str,
+            ipv6_cidr: &str,
+            tcp_buf_size: usize,
+            ipv6_enabled: bool,
+        ) -> Self {
+            let mut dev = TunBridgeDevice::new(mtu);
+            let mut iface_cfg = Config::new(HardwareAddress::Ip);
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x4e61_6976_6555_6f54)
+                ^ 0x4e61_6976_6555_6f54;
+            iface_cfg.random_seed = seed;
+            let mut iface = Interface::new(iface_cfg, &mut dev, SmolInstant::now());
+            iface.set_any_ip(true);
+
+            let (v4_ip, v4_pfx) =
+                parse_v4_cidr(ipv4_cidr).unwrap_or((Ipv4Addr::new(172, 19, 0, 1), 30));
+            let (v6_ip, v6_pfx) = parse_v6_cidr(ipv6_cidr)
+                .unwrap_or((Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1), 126));
+
+            iface.update_ip_addrs(|addrs| {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(v4_ip), v4_pfx));
+                if ipv6_enabled {
+                    let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(v6_ip), v6_pfx));
+                }
+            });
+
+            // CRITICAL for smoltcp 0.12 AnyIP: the default route's gateway MUST be one of
+            // the interface's own `ip_addrs` (smoltcp checks `self.has_ip_addr(router_addr)`),
+            // otherwise smoltcp silently drops every packet addressed to non-local IPs!
+            let _ = iface.routes_mut().add_default_ipv4_route(v4_ip);
+            if ipv6_enabled {
+                let _ = iface.routes_mut().add_default_ipv6_route(v6_ip);
             }
 
-            // 3. Poll smoltcp interface
-            let now = SmolInstant::now();
-            iface.poll(now, &mut dev, &mut sockets);
+            Self {
+                dev,
+                iface,
+                sockets: SocketSet::new(vec![]),
+                tcp_bridges: HashMap::new(),
+                active_tuples: HashMap::new(),
+                tun_notify: Arc::new(Notify::new()),
+                tcp_buf_size: tcp_buf_size.max(4096),
+                ipv6_enabled,
+            }
+        }
 
-            // 4. Pump data between smoltcp TCP sockets and Tokio tasks
-            let mut dead_handles = Vec::new();
-            for (&handle, entry) in tcp_bridges.iter_mut() {
-                let sock = sockets.get_mut::<tcp::Socket>(handle);
+        pub fn active_tcp_count(&self) -> usize {
+            self.tcp_bridges.len()
+        }
 
-                // Read from smoltcp -> push to app
-                if sock.can_recv() {
-                    let _ = sock.recv(|data| {
-                        if data.is_empty() {
-                            (0, ())
-                        } else if entry.to_app.try_send(data.to_vec()).is_ok() {
-                            (data.len(), ())
+        pub fn active_tuple_count(&self) -> usize {
+            self.active_tuples.len()
+        }
+
+        /// Ingest one raw IPv4/IPv6 packet from the TUN interface.
+        pub fn ingest_packet(&mut self, pkt: &[u8]) -> IngestEvent {
+            if pkt.is_empty() {
+                return IngestEvent::None;
+            }
+            if (pkt[0] >> 4) == 6 && !self.ipv6_enabled {
+                return IngestEvent::None;
+            }
+            match inspect_ip_packet(pkt) {
+                Some(IpPacketInfo::Udp { src, dst, payload }) => IngestEvent::Udp {
+                    src,
+                    dst,
+                    payload: payload.to_vec(),
+                },
+                Some(IpPacketInfo::TcpSyn { src, dst }) => {
+                    // Clean up stale tuple if the previous socket already closed / entered TimeWait
+                    if let Some(&old_handle) = self.active_tuples.get(&(src, dst)) {
+                        let old_dead = matches!(
+                            self.sockets.get::<tcp::Socket>(old_handle).state(),
+                            TcpState::Closed | TcpState::TimeWait
+                        );
+                        if old_dead {
+                            self.cleanup_handle(old_handle);
                         } else {
-                            (0, ())
+                            // Retransmitted SYN for an existing live socket
+                            self.dev.rx_queue.push_back(pkt.to_vec());
+                            return IngestEvent::None;
                         }
-                    });
-                }
+                    }
 
-                // Drain app writes -> write_buf
-                while entry.write_buf.len() < tcp_buf_size {
-                    match entry.from_app.try_recv() {
-                        Ok(chunk) => entry.write_buf.extend(chunk),
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            entry.app_closed = true;
-                            break;
+                    let rx_buf = tcp::SocketBuffer::new(vec![0u8; self.tcp_buf_size]);
+                    let tx_buf = tcp::SocketBuffer::new(vec![0u8; self.tcp_buf_size]);
+                    let mut sock = tcp::Socket::new(rx_buf, tx_buf);
+                    sock.set_nagle_enabled(false);
+                    sock.set_timeout(Some(SmolDuration::from_secs(60)));
+                    sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
+                    let listen_ep = IpListenEndpoint {
+                        addr: Some(to_smol_ip(dst.ip())),
+                        port: dst.port(),
+                    };
+                    if sock.listen(listen_ep).is_err() {
+                        return IngestEvent::None;
+                    }
+                    let handle = self.sockets.add(sock);
+                    // Feed SYN immediately so smoltcp binds this exact socket to `src` (and rejects bad checksums)
+                    self.dev.rx_queue.push_back(pkt.to_vec());
+                    self.iface
+                        .poll(SmolInstant::now(), &mut self.dev, &mut self.sockets);
+
+                    let state = self.sockets.get::<tcp::Socket>(handle).state();
+                    if matches!(state, TcpState::Listen | TcpState::Closed) {
+                        // smoltcp rejected the SYN (e.g. bad checksum); do not leak socket or spawn relay
+                        self.sockets.remove(handle);
+                        return IngestEvent::None;
+                    }
+
+                    let shared = Arc::new(Mutex::new(TcpBridgeShared::new(self.tcp_buf_size)));
+                    self.tcp_bridges.insert(handle, shared.clone());
+                    self.active_tuples.insert((src, dst), handle);
+                    let stream = VirtualTcpStream::new(shared, self.tun_notify.clone());
+                    IngestEvent::NewTcp { src, dst, stream }
+                }
+                Some(IpPacketInfo::TcpOther) => {
+                    self.dev.rx_queue.push_back(pkt.to_vec());
+                    IngestEvent::None
+                }
+                None => IngestEvent::None,
+            }
+        }
+
+        /// Poll smoltcp, pump data between all active `VirtualTcpStream`s and smoltcp sockets,
+        /// clean up closed sockets, and return the recommended delay before the next timer poll.
+        pub fn poll_and_pump(&mut self) -> Duration {
+            let now = SmolInstant::now();
+            self.iface.poll(now, &mut self.dev, &mut self.sockets);
+
+            let mut dead_handles = Vec::new();
+            let mut wakers_to_wake = Vec::new();
+
+            for (&handle, shared) in self.tcp_bridges.iter() {
+                let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+                let mut st = shared.lock().unwrap();
+                let mut woke_reader = false;
+                let mut woke_writer = false;
+
+                // 1. Pull from smoltcp RX -> to_app (respecting bounded max_buf)
+                if !st.to_app_closed && sock.can_recv() {
+                    let avail = st.max_buf.saturating_sub(st.to_app.len());
+                    if avail > 0 {
+                        let mut pulled = 0usize;
+                        let _ = sock.recv(|data| {
+                            let take = data.len().min(avail);
+                            st.to_app.extend(&data[..take]);
+                            pulled = take;
+                            (take, ())
+                        });
+                        if pulled > 0 {
+                            woke_reader = true;
                         }
                     }
                 }
 
-                // Push write_buf -> smoltcp
-                if sock.can_send() && !entry.write_buf.is_empty() {
-                    let (s1, _) = entry.write_buf.as_slices();
-                    if !s1.is_empty() {
-                        if let Ok(sent) = sock.send_slice(s1) {
-                            entry.write_buf.drain(..sent);
+                // 2. Propagate client FIN (half-close) once all RX data has been drained
+                let state = sock.state();
+                if !st.to_app_eof
+                    && !sock.can_recv()
+                    && !sock.may_recv()
+                    && !matches!(
+                        state,
+                        TcpState::Listen | TcpState::SynReceived | TcpState::SynSent
+                    )
+                {
+                    st.to_app_eof = true;
+                    woke_reader = true;
+                }
+
+                // 3. Push from_app -> smoltcp TX (draining both VecDeque slices if space allows)
+                for _ in 0..2 {
+                    if !sock.can_send() || st.from_app.is_empty() {
+                        break;
+                    }
+                    let (s1, _) = st.from_app.as_slices();
+                    if s1.is_empty() {
+                        break;
+                    }
+                    match sock.send_slice(s1) {
+                        Ok(sent) if sent > 0 => {
+                            st.from_app.drain(..sent);
+                            woke_writer = true;
                         }
+                        _ => break,
                     }
                 }
 
-                if entry.app_closed && entry.write_buf.is_empty() && sock.is_open() {
-                    sock.close();
+                // 4. Propagate app shutdown (FIN) or abrupt drop on handshake (RST)
+                if st.from_app_shutdown && st.from_app.is_empty() {
+                    if st.to_app_closed
+                        && matches!(sock.state(), TcpState::Listen | TcpState::SynReceived)
+                    {
+                        sock.abort();
+                    } else if matches!(
+                        sock.state(),
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::Listen
+                            | TcpState::SynReceived
+                    ) {
+                        sock.close();
+                    }
                 }
 
                 if matches!(sock.state(), TcpState::Closed | TcpState::TimeWait) {
+                    st.smol_closed = true;
+                    st.to_app_eof = true;
+                    woke_reader = true;
+                    woke_writer = true;
                     dead_handles.push(handle);
                 }
+
+                if woke_reader {
+                    if let Some(w) = st.app_read_waker.take() {
+                        wakers_to_wake.push(w);
+                    }
+                }
+                if woke_writer {
+                    if let Some(w) = st.app_write_waker.take() {
+                        wakers_to_wake.push(w);
+                    }
+                }
+            }
+
+            for w in wakers_to_wake {
+                w.wake();
             }
 
             for handle in dead_handles {
-                tcp_bridges.remove(&handle);
-                active_tuples.retain(|_, h| *h != handle);
-                sockets.remove(handle);
+                self.cleanup_handle(handle);
             }
 
-            // Re-poll after writes so outgoing packets enter tx_queue immediately
-            iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+            // Re-poll immediately so outgoing segments / FINs / ACKs enter tx_queue right away
+            let now2 = SmolInstant::now();
+            self.iface.poll(now2, &mut self.dev, &mut self.sockets);
 
-            // 5. Flush tx_queue to /dev/net/tun
-            while let Some(out_pkt) = dev.tx_queue.pop_front() {
-                let _ = unsafe {
-                    libc::write(
-                        tun_fd.as_raw_fd(),
-                        out_pkt.as_ptr() as *const libc::c_void,
-                        out_pkt.len(),
-                    )
-                };
-            }
-
-            if !got_tun {
-                tokio::select! {
-                    _ = tick.tick() => {}
-                    guard = tun_fd.readable() => {
-                        if let Ok(mut g) = guard {
-                            g.clear_ready();
-                        }
-                    }
-                    Some(reply) = udp_reply_rx.recv() => {
-                        if let Some(ip_pkt) = build_udp_ip_packet(reply.src, reply.dst, &reply.payload) {
-                            dev.tx_queue.push_back(ip_pkt);
-                        }
-                    }
+            if self.tcp_bridges.is_empty() {
+                Duration::from_millis(500)
+            } else {
+                match self.iface.poll_delay(now2, &self.sockets) {
+                    Some(d) => Duration::from_millis(d.total_millis().clamp(1, 50)),
+                    None => Duration::from_millis(50),
                 }
             }
         }
+
+        fn cleanup_handle(&mut self, handle: SocketHandle) {
+            if let Some(shared) = self.tcp_bridges.remove(&handle) {
+                let (rw, ww) = {
+                    let mut st = shared.lock().unwrap();
+                    st.smol_closed = true;
+                    st.to_app_eof = true;
+                    (st.app_read_waker.take(), st.app_write_waker.take())
+                };
+                if let Some(w) = rw {
+                    w.wake();
+                }
+                if let Some(w) = ww {
+                    w.wake();
+                }
+            }
+            self.active_tuples.retain(|_, h| *h != handle);
+            self.sockets.remove(handle);
+        }
+    }
+
+    fn parse_v4_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
+        let (ip_s, pfx_s) = cidr.split_once('/')?;
+        let ip: Ipv4Addr = ip_s.trim().parse().ok()?;
+        let pfx: u8 = pfx_s.trim().parse().ok()?;
+        if pfx > 32 {
+            return None;
+        }
+        Some((ip, pfx))
+    }
+
+    fn parse_v6_cidr(cidr: &str) -> Option<(Ipv6Addr, u8)> {
+        let (ip_s, pfx_s) = cidr.split_once('/')?;
+        let ip: Ipv6Addr = ip_s.trim().parse().ok()?;
+        let pfx: u8 = pfx_s.trim().parse().ok()?;
+        if pfx > 128 {
+            return None;
+        }
+        Some((ip, pfx))
     }
 
     fn to_smol_ip(ip: IpAddr) -> IpAddress {
@@ -443,13 +560,16 @@ mod linux_tun {
         }
     }
 
-    enum IpPacketInfo<'a> {
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum IpPacketInfo<'a> {
         TcpSyn { src: SocketAddr, dst: SocketAddr },
         TcpOther,
         Udp { src: SocketAddr, dst: SocketAddr, payload: &'a [u8] },
     }
 
-    fn inspect_ip_packet(pkt: &[u8]) -> Option<IpPacketInfo<'_>> {
+    /// Inspect a raw IPv4 or IPv6 packet, validating header lengths, total/payload length bounds,
+    /// IPv4 fragmentation flags, IPv6 extension headers, and L4 TCP/UDP header bounds.
+    pub fn inspect_ip_packet(pkt: &[u8]) -> Option<IpPacketInfo<'_>> {
         if pkt.is_empty() {
             return None;
         }
@@ -460,28 +580,72 @@ mod linux_tun {
                     return None;
                 }
                 let ihl = ((pkt[0] & 0x0f) as usize) * 4;
-                if ihl < 20 || pkt.len() < ihl {
+                let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+                if ihl < 20 || total_len < ihl || total_len > pkt.len() {
+                    return None;
+                }
+                // Reject IPv4 fragments (MF bit 0x2000 or non-zero fragment offset 0x1fff)
+                let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+                if (frag & 0x3fff) != 0 {
                     return None;
                 }
                 let proto = pkt[9];
                 let src_ip = IpAddr::V4(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]));
                 let dst_ip = IpAddr::V4(Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]));
-                let l4 = &pkt[ihl..];
+                let l4 = &pkt[ihl..total_len];
                 classify_l4(proto, src_ip, dst_ip, l4)
             }
             6 => {
                 if pkt.len() < 40 {
                     return None;
                 }
-                let proto = pkt[6];
+                let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+                let end = 40usize.checked_add(payload_len)?;
+                if end > pkt.len() {
+                    return None;
+                }
                 let mut sb = [0u8; 16];
                 let mut db = [0u8; 16];
                 sb.copy_from_slice(&pkt[8..24]);
                 db.copy_from_slice(&pkt[24..40]);
                 let src_ip = IpAddr::V6(Ipv6Addr::from(sb));
                 let dst_ip = IpAddr::V6(Ipv6Addr::from(db));
-                let l4 = &pkt[40..];
-                classify_l4(proto, src_ip, dst_ip, l4)
+
+                // Walk standard IPv6 extension headers safely (bounded at 8)
+                let mut next_hdr = pkt[6];
+                let mut offset = 40usize;
+                for _ in 0..8 {
+                    match next_hdr {
+                        6 | 17 => break,
+                        // Hop-by-Hop (0), Routing (43), Destination Options (60)
+                        0 | 43 | 60 => {
+                            if offset + 2 > end {
+                                return None;
+                            }
+                            let nh = pkt[offset];
+                            let ext_len = ((pkt[offset + 1] as usize) + 1) * 8;
+                            if offset + ext_len > end {
+                                return None;
+                            }
+                            next_hdr = nh;
+                            offset += ext_len;
+                        }
+                        // Fragment header (44): only accept atomic (offset=0, M=0)
+                        44 => {
+                            if offset + 8 > end {
+                                return None;
+                            }
+                            let frag_off_m = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+                            if (frag_off_m & 0xfff9) != 0 {
+                                return None;
+                            }
+                            next_hdr = pkt[offset];
+                            offset += 8;
+                        }
+                        _ => return None,
+                    }
+                }
+                classify_l4(next_hdr, src_ip, dst_ip, &pkt[offset..end])
             }
             _ => None,
         }
@@ -499,10 +663,15 @@ mod linux_tun {
                 if l4.len() < 20 {
                     return None;
                 }
+                let data_offset = ((l4[12] >> 4) as usize) * 4;
+                if data_offset < 20 || data_offset > l4.len() {
+                    return None;
+                }
                 let src_port = u16::from_be_bytes([l4[0], l4[1]]);
                 let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
                 let flags = l4[13];
-                let is_syn = (flags & 0x02) != 0 && (flags & 0x10) == 0;
+                // Pure SYN (SYN=1, ACK=0, RST=0, FIN=0)
+                let is_syn = (flags & 0x17) == 0x02;
                 if is_syn {
                     Some(IpPacketInfo::TcpSyn {
                         src: SocketAddr::new(src_ip, src_port),
@@ -533,7 +702,11 @@ mod linux_tun {
         }
     }
 
-    fn build_udp_ip_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    /// Build a complete IPv4 or IPv6 UDP reply packet with accurate IP & UDP checksums.
+    /// Automatically unmaps IPv4-mapped IPv6 addresses.
+    pub fn build_udp_ip_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+        let src = normalize_socket_addr(src);
+        let dst = normalize_socket_addr(dst);
         match (src, dst) {
             (SocketAddr::V4(s4), SocketAddr::V4(d4)) => {
                 let udp_len = 8 + payload.len();
@@ -587,7 +760,7 @@ mod linux_tun {
         }
     }
 
-    fn internet_checksum(data: &[u8]) -> u16 {
+    pub fn internet_checksum(data: &[u8]) -> u16 {
         let mut sum = 0u32;
         let mut chunks = data.chunks_exact(2);
         for c in &mut chunks {
@@ -602,7 +775,7 @@ mod linux_tun {
         !(sum as u16)
     }
 
-    fn udp_v4_checksum(src: [u8; 4], dst: [u8; 4], udp: &[u8]) -> u16 {
+    pub fn udp_v4_checksum(src: [u8; 4], dst: [u8; 4], udp: &[u8]) -> u16 {
         let mut pseudo = Vec::with_capacity(12 + udp.len());
         pseudo.extend_from_slice(&src);
         pseudo.extend_from_slice(&dst);
@@ -611,10 +784,14 @@ mod linux_tun {
         pseudo.extend_from_slice(&(udp.len() as u16).to_be_bytes());
         pseudo.extend_from_slice(udp);
         let ck = internet_checksum(&pseudo);
-        if ck == 0 { 0xffff } else { ck }
+        if ck == 0 {
+            0xffff
+        } else {
+            ck
+        }
     }
 
-    fn udp_v6_checksum(src: [u8; 16], dst: [u8; 16], udp: &[u8]) -> u16 {
+    pub fn udp_v6_checksum(src: [u8; 16], dst: [u8; 16], udp: &[u8]) -> u16 {
         let mut pseudo = Vec::with_capacity(40 + udp.len());
         pseudo.extend_from_slice(&src);
         pseudo.extend_from_slice(&dst);
@@ -622,6 +799,220 @@ mod linux_tun {
         pseudo.extend_from_slice(&[0, 0, 0, 17]);
         pseudo.extend_from_slice(udp);
         let ck = internet_checksum(&pseudo);
-        if ck == 0 { 0xffff } else { ck }
+        if ck == 0 {
+            0xffff
+        } else {
+            ck
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn serve_tun(_ctx: Arc<RouterContext>) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "TUN inbound is only supported on Linux/OpenWrt",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub async fn serve_tun(ctx: Arc<RouterContext>) -> io::Result<()> {
+    linux_tun::serve_tun_linux(ctx).await
+}
+
+#[cfg(target_os = "linux")]
+mod linux_tun {
+    use super::stack::{build_udp_ip_packet, IngestEvent, TunStack};
+    use crate::inbound::{relay_tcp, RouterContext, UdpRelayPool, UdpReply};
+    use crate::socks5::TargetAddr;
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use tokio::io::unix::AsyncFd;
+    use tokio::sync::mpsc;
+
+    const IFF_TUN: libc::c_short = 0x0001;
+    const IFF_NO_PI: libc::c_short = 0x1000;
+    const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+
+    #[repr(C)]
+    struct IfReq {
+        ifr_name: [libc::c_char; libc::IFNAMSIZ],
+        ifr_flags: libc::c_short,
+        _pad: [u8; 22],
+    }
+
+    fn open_tun_device(name: &str) -> io::Result<std::fs::File> {
+        let file = OpenOptions::new().read(true).write(true).open("/dev/net/tun")?;
+        let mut req = IfReq {
+            ifr_name: [0; libc::IFNAMSIZ],
+            ifr_flags: IFF_TUN | IFF_NO_PI,
+            _pad: [0; 22],
+        };
+        let bytes = name.as_bytes();
+        let copy_len = bytes.len().min(libc::IFNAMSIZ - 1);
+        for (dst_byte, &src_byte) in req.ifr_name[..copy_len].iter_mut().zip(bytes) {
+            *dst_byte = src_byte as libc::c_char;
+        }
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Set non-blocking
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+
+    pub async fn serve_tun_linux(ctx: Arc<RouterContext>) -> io::Result<()> {
+        let tun_file = open_tun_device(&ctx.cfg.tun.name)?;
+        let mtu = ctx.cfg.tun.mtu;
+        // SAFETY: `tun_file` is an exclusively owned, open, non-blocking TUN file descriptor
+        // whose lifetime is managed solely by `AsyncFd`.
+        let tun_fd = unsafe { AsyncFd::register(tun_file)? };
+
+        let tcp_buf_size = if ctx.cfg.low_mem_mode { 16384 } else { 65535 };
+        let mut stack = TunStack::new(
+            mtu,
+            &ctx.cfg.tun.ipv4,
+            &ctx.cfg.tun.ipv6,
+            tcp_buf_size,
+            ctx.cfg.ipv6,
+        );
+        let tun_notify = stack.tun_notify.clone();
+
+        let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpReply>(256);
+        let udp_pool = UdpRelayPool::new(ctx.clone(), udp_reply_tx);
+
+        let mut pkt_buf = vec![0u8; mtu + 128];
+
+        eprintln!(
+            "[tun] started interface {} (mtu={}, ipv6={})",
+            ctx.cfg.tun.name, mtu, ctx.cfg.ipv6
+        );
+
+        loop {
+            // 1. Drain UDP replies into TUN tx queue
+            while let Ok(reply) = udp_reply_rx.try_recv() {
+                if let Some(ip_pkt) = build_udp_ip_packet(reply.src, reply.dst, &reply.payload) {
+                    stack.dev.tx_queue.push_back(ip_pkt);
+                }
+            }
+
+            // 2. Read available packets from /dev/net/tun without blocking (bounded batch per iteration)
+            let mut got_tun = false;
+            for _ in 0..128 {
+                let n = unsafe {
+                    libc::read(
+                        tun_fd.as_raw_fd(),
+                        pkt_buf.as_mut_ptr() as *mut libc::c_void,
+                        pkt_buf.len(),
+                    )
+                };
+                if n > 0 {
+                    got_tun = true;
+                    let pkt = &pkt_buf[..n as usize];
+                    match stack.ingest_packet(pkt) {
+                        IngestEvent::Udp { src, dst, payload } => {
+                            let pool = udp_pool.clone();
+                            tokio::spawn(async move {
+                                pool.handle_packet(src, dst, payload).await;
+                            });
+                        }
+                        IngestEvent::NewTcp { src, dst, stream } => {
+                            let c = ctx.clone();
+                            tokio::spawn(async move {
+                                let _ = relay_tcp(
+                                    c,
+                                    Some(src.ip()),
+                                    TargetAddr::Ip(dst),
+                                    stream,
+                                    Vec::new(),
+                                )
+                                .await;
+                            });
+                        }
+                        IngestEvent::None => {}
+                    }
+                } else if n == 0 {
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    match err.kind() {
+                        io::ErrorKind::Interrupted => continue,
+                        io::ErrorKind::WouldBlock => break,
+                        _ => return Err(err),
+                    }
+                }
+            }
+
+            // 3. Poll smoltcp & pump all TCP streams
+            let next_delay = stack.poll_and_pump();
+
+            // 4. Flush tx_queue to /dev/net/tun (retrying on EINTR; yielding on WouldBlock without spinning)
+            let mut tx_blocked = false;
+            'flush: while let Some(out_pkt) = stack.dev.tx_queue.pop_front() {
+                loop {
+                    let n = unsafe {
+                        libc::write(
+                            tun_fd.as_raw_fd(),
+                            out_pkt.as_ptr() as *const libc::c_void,
+                            out_pkt.len(),
+                        )
+                    };
+                    if n >= 0 {
+                        break;
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        // Cap backlog so memory stays bounded if kernel TUN queue stalls
+                        if stack.dev.tx_queue.len() < 512 {
+                            stack.dev.tx_queue.push_front(out_pkt);
+                        }
+                        tx_blocked = true;
+                        break 'flush;
+                    }
+                    break;
+                }
+            }
+
+            if !got_tun || tx_blocked {
+                let wait_delay = if tx_blocked {
+                    next_delay.min(std::time::Duration::from_millis(2))
+                } else {
+                    next_delay
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(wait_delay) => {}
+                    _ = tun_notify.notified(), if !tx_blocked => {}
+                    guard = tun_fd.writable(), if tx_blocked => {
+                        match guard {
+                            Ok(mut g) => g.clear_ready(),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    guard = tun_fd.readable(), if !tx_blocked => {
+                        match guard {
+                            Ok(mut g) => g.clear_ready(),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Some(reply) = udp_reply_rx.recv(), if !tx_blocked => {
+                        if let Some(ip_pkt) = build_udp_ip_packet(reply.src, reply.dst, &reply.payload) {
+                            stack.dev.tx_queue.push_back(ip_pkt);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

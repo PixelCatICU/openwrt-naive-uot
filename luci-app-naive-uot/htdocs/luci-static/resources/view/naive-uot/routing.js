@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require dom';
 'require form';
 'require uci';
 'require ui';
@@ -9,15 +10,15 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.load('naive-uot'),
-			naiveRpc.status(),
-			naiveRpc.getCustomRules()
+			naiveRpc.status().catch(function() { return {}; }),
+			naiveRpc.getCustomRules().catch(function() { return {}; })
 		]);
 	},
 
 	render: function(results) {
+		var self = this;
 		var st = results[1] || {};
 		var customRules = results[2] || {};
-		var meta = st.rules_meta || {};
 
 		var ruleDefs = [
 			{ key: 'chinalist', label: _('大陆直连域名白名单 (chinalist)') },
@@ -30,43 +31,80 @@ return view.extend({
 			{ key: 'remote_blocklist', label: _('自定义远程屏蔽黑名单订阅 (强制拦截)') }
 		];
 
-		var rows = [
-			E('tr', { 'class': 'tr table-titles' }, [
-				E('th', { 'class': 'th' }, _('黑白名单规则库')),
-				E('th', { 'class': 'th' }, _('条目数')),
-				E('th', { 'class': 'th' }, _('上次更新')),
-				E('th', { 'class': 'th right' }, _('操作'))
-			])
-		];
+		var tableHost = E('div');
+		var renderRuleTable;
 
-		ruleDefs.forEach(function(def) {
-			var info = meta[def.key] || { lines: 0, updated: 'never', has_backup: false };
-			rows.push(E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td' }, def.label),
-				E('td', { 'class': 'td' }, String(info.lines || 0)),
-				E('td', { 'class': 'td' }, info.updated || 'never'),
-				E('td', { 'class': 'td right' }, [
-					E('button', {
-						'class': 'btn cbi-button-action',
-						'click': function() {
-							return naiveRpc.update('rule', def.key).then(function() {
-								ui.addNotification(null, E('p', _('已触发更新：') + def.label + _('，完成后自动热重载不断网。')), 'info');
-							});
-						}
-					}, _('立即更新')),
-					' ',
-					E('button', {
-						'class': 'btn cbi-button-neutral',
-						'disabled': !info.has_backup ? 'disabled' : null,
-						'click': function() {
-							return naiveRpc.update('rollback_rule', def.key).then(function(r) {
-								ui.addNotification(null, E('p', (r && r.ok) ? _('已回滚上一版规则并热重载。') : _('没有可回滚的备份。')), 'info');
-							});
-						}
-					}, _('回滚'))
+		var warnUnsavedUrlChanges = function() {
+			var ch = uci.changes();
+			if (ch && ch['naive-uot'] && ch['naive-uot'].length > 0) {
+				ui.addNotification(null, E('p', _('提示：检测到有未保存的订阅 URL 更改，本次更新将使用已保存的 URL；如需生效新 URL，请先点击页面底部「保存并应用」。')), 'warning');
+			}
+		};
+
+		var refreshRuleMeta = function() {
+			return naiveRpc.status().then(function(newSt) {
+				renderRuleTable((newSt && newSt.rules_meta) || {});
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', _('刷新规则状态失败：') + naiveRpc.errorMessage(err)), 'error');
+			});
+		};
+
+		renderRuleTable = function(meta) {
+			var rows = [
+				E('tr', { 'class': 'tr table-titles' }, [
+					E('th', { 'class': 'th' }, _('黑白名单规则库')),
+					E('th', { 'class': 'th' }, _('条目数')),
+					E('th', { 'class': 'th' }, _('上次更新')),
+					E('th', { 'class': 'th right' }, _('操作'))
 				])
-			]));
-		});
+			];
+
+			ruleDefs.forEach(function(def) {
+				var info = meta[def.key] || { lines: 0, updated: 'never', has_backup: false };
+				rows.push(E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td' }, def.label),
+					E('td', { 'class': 'td' }, String(info.lines || 0)),
+					E('td', { 'class': 'td' }, info.updated || 'never'),
+					E('td', { 'class': 'td right' }, [
+						E('button', {
+							'class': 'btn cbi-button-action',
+							'click': ui.createHandlerFn(self, function() {
+								warnUnsavedUrlChanges();
+								return naiveRpc.update('rule', def.key).then(function(r) {
+									if (r && r.ok === false) {
+										ui.addNotification(null, E('p', _('触发更新失败：') + (r.error || '')), 'warning');
+										return;
+									}
+									ui.addNotification(null, E('p', _('已触发更新：') + def.label + _('，完成后自动热重载不断网。')), 'info');
+								}).catch(function(err) {
+									ui.addNotification(null, E('p', _('触发更新失败：') + naiveRpc.errorMessage(err)), 'error');
+								});
+							})
+						}, _('立即更新')),
+						' ',
+						E('button', {
+							'class': 'btn cbi-button-neutral',
+							'disabled': !info.has_backup ? 'disabled' : null,
+							'click': ui.createHandlerFn(self, function() {
+								return naiveRpc.update('rollback_rule', def.key).then(function(r) {
+									if (r && r.ok) {
+										ui.addNotification(null, E('p', _('已回滚上一版规则并热重载。')), 'info');
+										return refreshRuleMeta();
+									}
+									ui.addNotification(null, E('p', ((r && r.error) || _('没有可回滚的备份。'))), 'warning');
+								}).catch(function(err) {
+									ui.addNotification(null, E('p', _('规则回滚失败：') + naiveRpc.errorMessage(err)), 'error');
+								});
+							})
+						}, _('回滚'))
+					])
+				]));
+			});
+
+			dom.content(tableHost, E('table', { 'class': 'table' }, rows));
+		};
+
+		renderRuleTable(st.rules_meta || {});
 
 		// Local Custom Whitelist / Blacklist Editor
 		var taDirect = E('textarea', {
@@ -124,8 +162,8 @@ return view.extend({
 		o = devs.option(form.Value, 'remark', _('设备备注'));
 		o.placeholder = 'AppleTV / NAS / 手机';
 
-		o = devs.option(form.Value, 'ip', _('局域网 IP（可选，优先于 MAC）'));
-		o.datatype = 'ipaddr';
+		o = devs.option(form.Value, 'ip', _('局域网 IP / CIDR（可选，优先于 MAC）'));
+		o.datatype = 'or(ipaddr,cidr)';
 		o.placeholder = '192.168.1.50';
 
 		o = devs.option(form.Value, 'mac', _('MAC 地址（可选）'));
@@ -141,18 +179,31 @@ return view.extend({
 
 		return m.render().then(function(mapEl) {
 			var listCard = E('div', { 'class': 'cbi-section', 'style': 'padding:12px;margin-bottom:16px;' }, [
-				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;' }, [
+				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;' }, [
 					E('h3', { 'style': 'margin:0;' }, _('远程黑白名单状态与独立更新')),
-					E('button', {
-						'class': 'btn cbi-button-positive',
-						'click': function() {
-							return naiveRpc.update('rules', '').then(function() {
-								ui.addNotification(null, E('p', _('已启动全部已启用白名单/黑名单的批量更新（可在“自动更新”或“日志”页查看进度）。')), 'info');
-							});
-						}
-					}, _('一键更新全部黑白名单'))
+					E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
+						E('button', {
+							'class': 'btn cbi-button-neutral',
+							'click': ui.createHandlerFn(self, refreshRuleMeta)
+						}, _('刷新状态')),
+						E('button', {
+							'class': 'btn cbi-button-positive',
+							'click': ui.createHandlerFn(self, function() {
+								warnUnsavedUrlChanges();
+								return naiveRpc.update('rules', '').then(function(r) {
+									if (r && r.ok === false) {
+										ui.addNotification(null, E('p', _('启动批量更新失败：') + (r.error || '')), 'warning');
+										return;
+									}
+									ui.addNotification(null, E('p', _('已启动全部已启用白名单/黑名单的批量更新（可在“自动更新”或“日志”页查看进度）。')), 'info');
+								}).catch(function(err) {
+									ui.addNotification(null, E('p', _('启动批量更新失败：') + naiveRpc.errorMessage(err)), 'error');
+								});
+							})
+						}, _('一键更新全部黑白名单'))
+					])
 				]),
-				E('table', { 'class': 'table' }, rows)
+				tableHost
 			]);
 
 			var customCard = E('div', { 'class': 'cbi-section', 'style': 'padding:14px;margin-top:16px;' }, [
@@ -166,11 +217,17 @@ return view.extend({
 				E('div', { 'style': 'margin-top:10px;' }, [
 					E('button', {
 						'class': 'btn cbi-button-save',
-						'click': function() {
-							return naiveRpc.saveCustomRules(taDirect.value, taProxy.value, taBlock.value).then(function() {
-								ui.addNotification(null, E('p', _('本地黑白名单已保存并热重载生效！')), 'info');
+						'click': ui.createHandlerFn(self, function() {
+							return naiveRpc.saveCustomRules(taDirect.value, taProxy.value, taBlock.value).then(function(r) {
+								if (r && r.ok) {
+									ui.addNotification(null, E('p', _('本地黑白名单已保存并热重载生效！')), 'info');
+								} else {
+									ui.addNotification(null, E('p', _('保存本地黑白名单失败：') + ((r && r.error) || '')), 'warning');
+								}
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', _('保存本地黑白名单失败：') + naiveRpc.errorMessage(err)), 'error');
 							});
-						}
+						})
 					}, _('保存本地黑白名单并热重载'))
 				])
 			]);
