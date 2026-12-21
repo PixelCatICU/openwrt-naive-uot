@@ -762,11 +762,11 @@ pub mod stack {
 
     pub fn internet_checksum(data: &[u8]) -> u16 {
         let mut sum = 0u32;
-        let mut chunks = data.chunks_exact(2);
-        for c in &mut chunks {
-            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        let (chunks, remainder) = data.as_chunks::<2>();
+        for &c in chunks {
+            sum += u16::from_be_bytes(c) as u32;
         }
-        if let Some(&last) = chunks.remainder().first() {
+        if let Some(&last) = remainder.first() {
             sum += (last as u32) << 8;
         }
         while (sum >> 16) != 0 {
