@@ -1,54 +1,55 @@
 /*
- * macOS Sequoia System Settings Design System for luci-app-naive-uot
+ * libraries.dev Studio Monochrome Light/Dark Design System for luci-app-naive-uot
  * Strictly scoped under `.sr-page` so host LuCI themes (bootstrap, argon,
  * material, openwrt2020, etc.) are never polluted.
  */
 
 .sr-page {
-	--sr-bg: #f5f5f7;
+	--sr-bg: #fdfdfd;
 	--sr-card: #ffffff;
-	--sr-card-alt: #f8f8fa;
-	--sr-card-hover: rgba(0, 0, 0, 0.028);
-	--sr-border: rgba(0, 0, 0, 0.08);
-	--sr-hairline: rgba(0, 0, 0, 0.08);
-	--sr-text: #1d1d1f;
-	--sr-text-secondary: #6e6e73;
-	--sr-muted: #6e6e73;
-	--sr-blue: #007aff;
-	--sr-blue-hover: #0066d6;
-	--sr-blue-text: #0066d6;
-	--sr-blue-soft: rgba(0, 122, 255, 0.12);
-	--sr-green: #34c759;
-	--sr-green-hover: #2db84e;
-	--sr-green-text: #1e7e34;
-	--sr-green-soft: rgba(52, 199, 89, 0.12);
-	--sr-green-border: rgba(52, 199, 89, 0.34);
-	--sr-green-wash: rgba(52, 199, 89, 0.045);
-	--sr-amber: #ff9500;
-	--sr-amber-text: #a65600;
-	--sr-amber-soft: rgba(255, 149, 0, 0.12);
-	--sr-amber-border: rgba(255, 149, 0, 0.36);
-	--sr-amber-wash: rgba(255, 149, 0, 0.05);
-	--sr-red: #ff3b30;
-	--sr-red-text: #c92a22;
-	--sr-red-soft: rgba(255, 59, 48, 0.12);
-	--sr-red-border: rgba(255, 59, 48, 0.30);
-	--sr-neutral-soft: rgba(142, 142, 147, 0.12);
-	--sr-neutral-text: #515154;
-	--sr-switch-off: rgba(120, 120, 128, 0.24);
-	--sr-seg-bg: #e5e5ea;
+	--sr-card-alt: #f4f4f4;
+	--sr-card-hover: rgba(0, 0, 0, 0.026);
+	--sr-border: rgba(0, 0, 0, 0.06);
+	--sr-hairline: rgba(0, 0, 0, 0.06);
+	--sr-text: #0d0d0d;
+	--sr-text-secondary: #6c6c6c;
+	--sr-muted: #6c6c6c;
+	--sr-blue: #0d0d0d;
+	--sr-blue-hover: #262626;
+	--sr-blue-text: #0d0d0d;
+	--sr-blue-soft: #f4f4f4;
+	--sr-cta-text: #ffffff;
+	--sr-green: #10b981;
+	--sr-green-hover: #059669;
+	--sr-green-text: #047857;
+	--sr-green-soft: rgba(16, 185, 129, 0.12);
+	--sr-green-border: rgba(16, 185, 129, 0.30);
+	--sr-green-wash: rgba(16, 185, 129, 0.04);
+	--sr-amber: #f59e0b;
+	--sr-amber-text: #b45309;
+	--sr-amber-soft: rgba(245, 158, 11, 0.12);
+	--sr-amber-border: rgba(245, 158, 11, 0.32);
+	--sr-amber-wash: rgba(245, 158, 11, 0.045);
+	--sr-red: #ef4444;
+	--sr-red-text: #b91c1c;
+	--sr-red-soft: rgba(239, 68, 68, 0.11);
+	--sr-red-border: rgba(239, 68, 68, 0.28);
+	--sr-neutral-soft: #f4f4f4;
+	--sr-neutral-text: #525252;
+	--sr-switch-off: rgba(0, 0, 0, 0.16);
+	--sr-seg-bg: #f4f4f4;
 	--sr-seg-active: #ffffff;
-	--sr-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.10), 0 0 1px rgba(0, 0, 0, 0.06);
+	--sr-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 1px rgba(0, 0, 0, 0.04);
 	--sr-btn-ghost-bg: #ffffff;
-	--sr-btn-ghost-hover: #f5f5f7;
-	--sr-btn-ghost-border: rgba(0, 0, 0, 0.12);
-	--sr-btn-ghost-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
-	--sr-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-	--sr-focus-ring: rgba(0, 122, 255, 0.24);
-	--sr-log-bg: #1c1c1e;
-	--sr-log-text: #e5e5ea;
+	--sr-btn-ghost-hover: #f4f4f4;
+	--sr-btn-ghost-border: rgba(0, 0, 0, 0.10);
+	--sr-btn-ghost-shadow: 0 1px 1px rgba(0, 0, 0, 0.03);
+	--sr-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+	--sr-focus-ring: rgba(13, 13, 13, 0.14);
+	--sr-log-bg: #0f0f11;
+	--sr-log-text: #e4e4e7;
 	--sr-input-bg: #ffffff;
-	--sr-input-border: rgba(0, 0, 0, 0.14);
+	--sr-input-border: rgba(0, 0, 0, 0.12);
 	--sr-radius: 10px;
 
 	font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
@@ -70,146 +71,149 @@
 
 @media (prefers-color-scheme: dark) {
 	.sr-page {
-		--sr-bg: #1c1c1e;
-		--sr-card: #2c2c2e;
-		--sr-card-alt: #323236;
-		--sr-card-hover: rgba(255, 255, 255, 0.05);
-		--sr-border: rgba(255, 255, 255, 0.09);
-		--sr-hairline: rgba(255, 255, 255, 0.09);
-		--sr-text: #f5f5f7;
-		--sr-text-secondary: #98989d;
-		--sr-muted: #98989d;
-		--sr-blue: #0a84ff;
-		--sr-blue-hover: #409cff;
-		--sr-blue-text: #4da3ff;
-		--sr-blue-soft: rgba(10, 132, 255, 0.16);
-		--sr-green: #30d158;
-		--sr-green-hover: #3ae063;
-		--sr-green-text: #32d74b;
-		--sr-green-soft: rgba(48, 209, 88, 0.16);
-		--sr-green-border: rgba(48, 209, 88, 0.34);
-		--sr-green-wash: rgba(48, 209, 88, 0.06);
-		--sr-amber: #ff9f0a;
-		--sr-amber-text: #ffb340;
-		--sr-amber-soft: rgba(255, 159, 10, 0.16);
-		--sr-amber-border: rgba(255, 159, 10, 0.36);
-		--sr-amber-wash: rgba(255, 159, 10, 0.07);
-		--sr-red: #ff453a;
-		--sr-red-text: #ff6961;
-		--sr-red-soft: rgba(255, 69, 58, 0.16);
-		--sr-red-border: rgba(255, 69, 58, 0.34);
-		--sr-neutral-soft: rgba(152, 152, 157, 0.16);
-		--sr-neutral-text: #aeaeb2;
-		--sr-switch-off: rgba(120, 120, 128, 0.36);
-		--sr-seg-bg: #1c1c1e;
-		--sr-seg-active: #3a3a3c;
-		--sr-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.32), 0 0 1px rgba(255, 255, 255, 0.06);
-		--sr-btn-ghost-bg: #3a3a3c;
-		--sr-btn-ghost-hover: #48484a;
-		--sr-btn-ghost-border: rgba(255, 255, 255, 0.10);
-		--sr-btn-ghost-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-		--sr-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
-		--sr-focus-ring: rgba(10, 132, 255, 0.30);
-		--sr-log-bg: #141416;
-		--sr-log-text: #e5e5ea;
-		--sr-input-bg: #1c1c1e;
-		--sr-input-border: rgba(255, 255, 255, 0.14);
+		--sr-bg: #0f0f11;
+		--sr-card: #18181b;
+		--sr-card-alt: #202024;
+		--sr-card-hover: rgba(255, 255, 255, 0.04);
+		--sr-border: #27272b;
+		--sr-hairline: #27272b;
+		--sr-text: #f5f5f5;
+		--sr-text-secondary: #a1a1aa;
+		--sr-muted: #a1a1aa;
+		--sr-blue: #f5f5f5;
+		--sr-blue-hover: #e4e4e7;
+		--sr-blue-text: #f5f5f5;
+		--sr-blue-soft: rgba(255, 255, 255, 0.08);
+		--sr-cta-text: #0f0f11;
+		--sr-green: #10b981;
+		--sr-green-hover: #059669;
+		--sr-green-text: #34d399;
+		--sr-green-soft: rgba(16, 185, 129, 0.16);
+		--sr-green-border: rgba(16, 185, 129, 0.34);
+		--sr-green-wash: rgba(16, 185, 129, 0.06);
+		--sr-amber: #f59e0b;
+		--sr-amber-text: #fbbf24;
+		--sr-amber-soft: rgba(245, 158, 11, 0.16);
+		--sr-amber-border: rgba(245, 158, 11, 0.34);
+		--sr-amber-wash: rgba(245, 158, 11, 0.065);
+		--sr-red: #ef4444;
+		--sr-red-text: #f87171;
+		--sr-red-soft: rgba(239, 68, 68, 0.16);
+		--sr-red-border: rgba(239, 68, 68, 0.34);
+		--sr-neutral-soft: #202024;
+		--sr-neutral-text: #a1a1aa;
+		--sr-switch-off: #2e2e33;
+		--sr-seg-bg: #0f0f11;
+		--sr-seg-active: #27272b;
+		--sr-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.40), 0 0 0 1px rgba(255, 255, 255, 0.06);
+		--sr-btn-ghost-bg: #18181b;
+		--sr-btn-ghost-hover: #27272b;
+		--sr-btn-ghost-border: #27272b;
+		--sr-btn-ghost-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+		--sr-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+		--sr-focus-ring: rgba(245, 245, 245, 0.20);
+		--sr-log-bg: #09090b;
+		--sr-log-text: #e4e4e7;
+		--sr-input-bg: #0f0f11;
+		--sr-input-border: #27272b;
 	}
 
 	[data-darkmode="false"] .sr-page {
-		--sr-bg: #f5f5f7;
+		--sr-bg: #fdfdfd;
 		--sr-card: #ffffff;
-		--sr-card-alt: #f8f8fa;
-		--sr-card-hover: rgba(0, 0, 0, 0.028);
-		--sr-border: rgba(0, 0, 0, 0.08);
-		--sr-hairline: rgba(0, 0, 0, 0.08);
-		--sr-text: #1d1d1f;
-		--sr-text-secondary: #6e6e73;
-		--sr-muted: #6e6e73;
-		--sr-blue: #007aff;
-		--sr-blue-hover: #0066d6;
-		--sr-blue-text: #0066d6;
-		--sr-blue-soft: rgba(0, 122, 255, 0.12);
-		--sr-green: #34c759;
-		--sr-green-hover: #2db84e;
-		--sr-green-text: #1e7e34;
-		--sr-green-soft: rgba(52, 199, 89, 0.12);
-		--sr-green-border: rgba(52, 199, 89, 0.34);
-		--sr-green-wash: rgba(52, 199, 89, 0.045);
-		--sr-amber: #ff9500;
-		--sr-amber-text: #a65600;
-		--sr-amber-soft: rgba(255, 149, 0, 0.12);
-		--sr-amber-border: rgba(255, 149, 0, 0.36);
-		--sr-amber-wash: rgba(255, 149, 0, 0.05);
-		--sr-red: #ff3b30;
-		--sr-red-text: #c92a22;
-		--sr-red-soft: rgba(255, 59, 48, 0.12);
-		--sr-red-border: rgba(255, 59, 48, 0.30);
-		--sr-neutral-soft: rgba(142, 142, 147, 0.12);
-		--sr-neutral-text: #515154;
-		--sr-switch-off: rgba(120, 120, 128, 0.24);
-		--sr-seg-bg: #e5e5ea;
+		--sr-card-alt: #f4f4f4;
+		--sr-card-hover: rgba(0, 0, 0, 0.026);
+		--sr-border: rgba(0, 0, 0, 0.06);
+		--sr-hairline: rgba(0, 0, 0, 0.06);
+		--sr-text: #0d0d0d;
+		--sr-text-secondary: #6c6c6c;
+		--sr-muted: #6c6c6c;
+		--sr-blue: #0d0d0d;
+		--sr-blue-hover: #262626;
+		--sr-blue-text: #0d0d0d;
+		--sr-blue-soft: #f4f4f4;
+		--sr-cta-text: #ffffff;
+		--sr-green: #10b981;
+		--sr-green-hover: #059669;
+		--sr-green-text: #047857;
+		--sr-green-soft: rgba(16, 185, 129, 0.12);
+		--sr-green-border: rgba(16, 185, 129, 0.30);
+		--sr-green-wash: rgba(16, 185, 129, 0.04);
+		--sr-amber: #f59e0b;
+		--sr-amber-text: #b45309;
+		--sr-amber-soft: rgba(245, 158, 11, 0.12);
+		--sr-amber-border: rgba(245, 158, 11, 0.32);
+		--sr-amber-wash: rgba(245, 158, 11, 0.045);
+		--sr-red: #ef4444;
+		--sr-red-text: #b91c1c;
+		--sr-red-soft: rgba(239, 68, 68, 0.11);
+		--sr-red-border: rgba(239, 68, 68, 0.28);
+		--sr-neutral-soft: #f4f4f4;
+		--sr-neutral-text: #525252;
+		--sr-switch-off: rgba(0, 0, 0, 0.16);
+		--sr-seg-bg: #f4f4f4;
 		--sr-seg-active: #ffffff;
-		--sr-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.10), 0 0 1px rgba(0, 0, 0, 0.06);
+		--sr-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 1px rgba(0, 0, 0, 0.04);
 		--sr-btn-ghost-bg: #ffffff;
-		--sr-btn-ghost-hover: #f5f5f7;
-		--sr-btn-ghost-border: rgba(0, 0, 0, 0.12);
-		--sr-btn-ghost-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
-		--sr-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-		--sr-focus-ring: rgba(0, 122, 255, 0.24);
-		--sr-log-bg: #1c1c1e;
-		--sr-log-text: #e5e5ea;
+		--sr-btn-ghost-hover: #f4f4f4;
+		--sr-btn-ghost-border: rgba(0, 0, 0, 0.10);
+		--sr-btn-ghost-shadow: 0 1px 1px rgba(0, 0, 0, 0.03);
+		--sr-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+		--sr-focus-ring: rgba(13, 13, 13, 0.14);
+		--sr-log-bg: #0f0f11;
+		--sr-log-text: #e4e4e7;
 		--sr-input-bg: #ffffff;
-		--sr-input-border: rgba(0, 0, 0, 0.14);
+		--sr-input-border: rgba(0, 0, 0, 0.12);
 	}
 }
 
 [data-darkmode="true"] .sr-page,
 .dark .sr-page {
-	--sr-bg: #1c1c1e;
-	--sr-card: #2c2c2e;
-	--sr-card-alt: #323236;
-	--sr-card-hover: rgba(255, 255, 255, 0.05);
-	--sr-border: rgba(255, 255, 255, 0.09);
-	--sr-hairline: rgba(255, 255, 255, 0.09);
-	--sr-text: #f5f5f7;
-	--sr-text-secondary: #98989d;
-	--sr-muted: #98989d;
-	--sr-blue: #0a84ff;
-	--sr-blue-hover: #409cff;
-	--sr-blue-text: #4da3ff;
-	--sr-blue-soft: rgba(10, 132, 255, 0.16);
-	--sr-green: #30d158;
-	--sr-green-hover: #3ae063;
-	--sr-green-text: #32d74b;
-	--sr-green-soft: rgba(48, 209, 88, 0.16);
-	--sr-green-border: rgba(48, 209, 88, 0.34);
-	--sr-green-wash: rgba(48, 209, 88, 0.06);
-	--sr-amber: #ff9f0a;
-	--sr-amber-text: #ffb340;
-	--sr-amber-soft: rgba(255, 159, 10, 0.16);
-	--sr-amber-border: rgba(255, 159, 10, 0.36);
-	--sr-amber-wash: rgba(255, 159, 10, 0.07);
-	--sr-red: #ff453a;
-	--sr-red-text: #ff6961;
-	--sr-red-soft: rgba(255, 69, 58, 0.16);
-	--sr-red-border: rgba(255, 69, 58, 0.34);
-	--sr-neutral-soft: rgba(152, 152, 157, 0.16);
-	--sr-neutral-text: #aeaeb2;
-	--sr-switch-off: rgba(120, 120, 128, 0.36);
-	--sr-seg-bg: #1c1c1e;
-	--sr-seg-active: #3a3a3c;
-	--sr-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.32), 0 0 1px rgba(255, 255, 255, 0.06);
-	--sr-btn-ghost-bg: #3a3a3c;
-	--sr-btn-ghost-hover: #48484a;
-	--sr-btn-ghost-border: rgba(255, 255, 255, 0.10);
-	--sr-btn-ghost-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-	--sr-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
-	--sr-focus-ring: rgba(10, 132, 255, 0.30);
-	--sr-log-bg: #141416;
-	--sr-log-text: #e5e5ea;
-	--sr-input-bg: #1c1c1e;
-	--sr-input-border: rgba(255, 255, 255, 0.14);
+	--sr-bg: #0f0f11;
+	--sr-card: #18181b;
+	--sr-card-alt: #202024;
+	--sr-card-hover: rgba(255, 255, 255, 0.04);
+	--sr-border: #27272b;
+	--sr-hairline: #27272b;
+	--sr-text: #f5f5f5;
+	--sr-text-secondary: #a1a1aa;
+	--sr-muted: #a1a1aa;
+	--sr-blue: #f5f5f5;
+	--sr-blue-hover: #e4e4e7;
+	--sr-blue-text: #f5f5f5;
+	--sr-blue-soft: rgba(255, 255, 255, 0.08);
+	--sr-cta-text: #0f0f11;
+	--sr-green: #10b981;
+	--sr-green-hover: #059669;
+	--sr-green-text: #34d399;
+	--sr-green-soft: rgba(16, 185, 129, 0.16);
+	--sr-green-border: rgba(16, 185, 129, 0.34);
+	--sr-green-wash: rgba(16, 185, 129, 0.06);
+	--sr-amber: #f59e0b;
+	--sr-amber-text: #fbbf24;
+	--sr-amber-soft: rgba(245, 158, 11, 0.16);
+	--sr-amber-border: rgba(245, 158, 11, 0.34);
+	--sr-amber-wash: rgba(245, 158, 11, 0.065);
+	--sr-red: #ef4444;
+	--sr-red-text: #f87171;
+	--sr-red-soft: rgba(239, 68, 68, 0.16);
+	--sr-red-border: rgba(239, 68, 68, 0.34);
+	--sr-neutral-soft: #202024;
+	--sr-neutral-text: #a1a1aa;
+	--sr-switch-off: #2e2e33;
+	--sr-seg-bg: #0f0f11;
+	--sr-seg-active: #27272b;
+	--sr-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.40), 0 0 0 1px rgba(255, 255, 255, 0.06);
+	--sr-btn-ghost-bg: #18181b;
+	--sr-btn-ghost-hover: #27272b;
+	--sr-btn-ghost-border: #27272b;
+	--sr-btn-ghost-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+	--sr-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+	--sr-focus-ring: rgba(245, 245, 245, 0.20);
+	--sr-log-bg: #09090b;
+	--sr-log-text: #e4e4e7;
+	--sr-input-bg: #0f0f11;
+	--sr-input-border: #27272b;
 }
 
 .sr-page.sr-modal-body {
@@ -556,7 +560,7 @@
 	flex-shrink: 0;
 }
 
-/* Apple Blue radio indicator */
+/* Stark ink radio indicator */
 .sr-page .sr-radio {
 	position: relative;
 	width: 18px;
@@ -580,7 +584,7 @@
 	width: 6px;
 	height: 6px;
 	border-radius: 50%;
-	background: #ffffff;
+	background: var(--sr-cta-text);
 	transform: translate(-50%, -50%);
 }
 
@@ -676,7 +680,7 @@
 	background: var(--sr-blue);
 	background-image: none;
 	border-color: var(--sr-blue);
-	color: #ffffff;
+	color: var(--sr-cta-text);
 	font-weight: 600;
 	box-shadow: none;
 }
@@ -877,14 +881,14 @@
 .sr-page button.sr-btn-primary,
 .sr-page a.sr-btn-primary {
 	background: var(--sr-blue);
-	color: #ffffff;
+	color: var(--sr-cta-text);
 	font-weight: 500;
 }
 
 .sr-page button.sr-btn-primary:hover,
 .sr-page a.sr-btn-primary:hover {
 	background: var(--sr-blue-hover);
-	color: #ffffff;
+	color: var(--sr-cta-text);
 	text-decoration: none;
 }
 

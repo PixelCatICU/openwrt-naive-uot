@@ -110,6 +110,7 @@ impl RuleEngine {
         if cfg.rules.enable_adblock {
             engine.block_domains.load_file(dir.join("adblock.txt"));
         }
+        engine.block_domains.compact();
         let adblock_count = engine.block_domains.len();
 
         // Mixed domain+IP custom and remote subscription files
@@ -127,6 +128,13 @@ impl RuleEngine {
         if cfg.rules.enable_remote_blacklist {
             load_mixed_rule_file(dir.join("remote_blacklist.txt"), &mut engine.proxy_domains, &mut engine.proxy_ips);
         }
+
+        engine.server_domains.compact();
+        engine.block_domains.compact();
+        engine.direct_domains.compact();
+        engine.proxy_domains.compact();
+        engine.chinalist.compact();
+        engine.gfwlist.compact();
 
         engine.stats = RuleStats {
             chinalist_domains: engine.chinalist.len(),

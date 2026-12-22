@@ -10,7 +10,7 @@ RULES_DIR="/etc/naive-uot/rules"
 META_DIR="/etc/naive-uot/rules/.meta"
 LOG_FILE="/tmp/naive-uot-update.log"
 TMP_DIR="/tmp/naive-uot-upd"
-PKG_VERSION="1.0.3"
+PKG_VERSION="1.0.4"
 
 mkdir -p "$RULES_DIR" "$META_DIR" "$TMP_DIR"
 
@@ -272,6 +272,15 @@ update_single_rule() {
 	min_lines="$(printf '%s' "$spec" | cut -d'|' -f3)"
 
 	url="$(uci -q get "naive-uot.rules.${uci_opt}" || echo '')"
+	if [ "$name" = "chnroute6" ]; then
+		if [ -z "$url" ] || [ "$url" = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn-ipv6.txt" ]; then
+			url="https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
+			log "INFO: auto-migrating chnroute6 URL to ${url}"
+			if command -v uci >/dev/null 2>&1; then
+				uci set "naive-uot.rules.url_chnroute6=${url}" >/dev/null 2>&1 && uci commit naive-uot >/dev/null 2>&1 || true
+			fi
+		fi
+	fi
 	if [ -z "$url" ]; then
 		log "SKIP: ${name} has no URL configured"
 		return 0
