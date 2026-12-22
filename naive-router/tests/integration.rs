@@ -268,12 +268,14 @@ fn test_routing_engine_all_6_modes_and_precedence() {
     let lan_direct_v6mapped = Some(IpAddr::V6(Ipv4Addr::new(192, 168, 1, 50).to_ipv6_mapped()));
     let lan_global = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 60)));
 
-    // Mode 1: BypassCn (default)
+    // Mode 1: BypassCn (default) — loads chinalist & chnroute, skips gfwlist on demand
     cfg.routing_mode = RoutingMode::BypassCn;
     cfg.block_quic_udp443 = true;
     let eng = RuleEngine::build(&cfg);
     assert_eq!(eng.stats().chinalist_domains, 3);
-    assert_eq!(eng.stats().gfwlist_domains, 2);
+    assert_eq!(eng.stats().chnroute_v4, 2);
+    assert_eq!(eng.stats().chnroute_v6, 1);
+    assert_eq!(eng.stats().gfwlist_domains, 0);
     // Proxy server anti-loop
     assert_eq!(
         eng.decide(lan_global, Some("vps.example.com"), None, false, 443),
@@ -393,9 +395,13 @@ fn test_routing_engine_all_6_modes_and_precedence() {
         Action::Proxy
     );
 
-    // Mode 2: ProxyForeign (GFWList)
+    // Mode 2: ProxyForeign (GFWList) — loads gfwlist, skips chinalist & chnroute on demand
     cfg.routing_mode = RoutingMode::ProxyForeign;
     let eng_gfw = RuleEngine::build(&cfg);
+    assert_eq!(eng_gfw.stats().gfwlist_domains, 2);
+    assert_eq!(eng_gfw.stats().chinalist_domains, 0);
+    assert_eq!(eng_gfw.stats().chnroute_v4, 0);
+    assert_eq!(eng_gfw.stats().chnroute_v6, 0);
     assert_eq!(
         eng_gfw.decide(lan_normal, Some("www.google.com"), None, false, 443),
         Action::Proxy
@@ -409,15 +415,79 @@ fn test_routing_engine_all_6_modes_and_precedence() {
         Action::Direct
     );
 
-    // Mode 3: Global
+    // Mode 3: Global — skips chinalist, chnroute, and gfwlist; keeps server/adblock/direct/proxy
     cfg.routing_mode = RoutingMode::Global;
     let eng_global = RuleEngine::build(&cfg);
+    assert_eq!(eng_global.stats().chinalist_domains, 0);
+    assert_eq!(eng_global.stats().chnroute_v4, 0);
+    assert_eq!(eng_global.stats().chnroute_v6, 0);
+    assert_eq!(eng_global.stats().gfwlist_domains, 0);
+    assert!(eng_global.stats().adblock_domains > 0);
+    assert!(eng_global.stats().direct_domains > 0);
+    assert!(eng_global.stats().proxy_domains > 0);
     assert_eq!(
         eng_global.decide(lan_normal, Some("www.baidu.com"), None, false, 443),
         Action::Proxy
     );
     assert_eq!(
         eng_global.decide(lan_normal, Some("my-direct.org"), None, false, 443),
+        Action::Direct
+    );
+    assert_eq!(
+        eng_global.decide(lan_normal, Some("a.doubleclick.net"), None, false, 443),
+        Action::Block
+    );
+    assert_eq!(
+        eng_global.decide(lan_global, Some("vps.example.com"), None, false, 443),
+        Action::Direct
+    );
+
+    // Per-device LAN ACL BypassCn/ProxyForeign under Global mode still loads required rulesets
+    let mut cfg_acl_mix = cfg.clone();
+    cfg_acl_mix.routing_mode = RoutingMode::Global;
+    cfg_acl_mix.lan_acl.rules.push(LanAclEntry {
+        ip: "192.168.1.70".to_string(),
+        mac: String::new(),
+        policy: LanDevicePolicy::BypassCn,
+        remark: "BypassCn-Dev".to_string(),
+    });
+    cfg_acl_mix.lan_acl.rules.push(LanAclEntry {
+        ip: "192.168.1.80".to_string(),
+        mac: String::new(),
+        policy: LanDevicePolicy::ProxyForeign,
+        remark: "Gfw-Dev".to_string(),
+    });
+    let eng_acl_mix = RuleEngine::build(&cfg_acl_mix);
+    assert_eq!(eng_acl_mix.stats().chinalist_domains, 3);
+    assert_eq!(eng_acl_mix.stats().gfwlist_domains, 2);
+    assert_eq!(
+        eng_acl_mix.decide(
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 70))),
+            Some("www.baidu.com"),
+            None,
+            false,
+            443
+        ),
+        Action::Direct
+    );
+    assert_eq!(
+        eng_acl_mix.decide(
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 80))),
+            Some("www.google.com"),
+            None,
+            false,
+            443
+        ),
+        Action::Proxy
+    );
+    assert_eq!(
+        eng_acl_mix.decide(
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 80))),
+            Some("example.com"),
+            None,
+            false,
+            443
+        ),
         Action::Direct
     );
 
@@ -1255,8 +1325,20 @@ async fn test_mixed_inbound_http_absolute_uri_rewrite_and_socks5_errors() {
 
 #[tokio::test]
 async fn test_api_endpoints_and_loopback_guard() {
+    let dir = std::env::temp_dir().join(format!("naive_api_mode_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("chinalist.txt"), "baidu.com\nqq.com\n").unwrap();
+    fs::write(dir.join("chnroute.txt"), "114.114.114.0/24\n").unwrap();
+    fs::write(dir.join("gfwlist.txt"), "google.com\nyoutube.com\ngithub.com\n").unwrap();
+
     let cfg = RouterConfig {
+        routing_mode: RoutingMode::BypassCn,
         so_mark: 0,
+        rules: RulesConfig {
+            dir: dir.to_string_lossy().into_owned(),
+            ..RulesConfig::default()
+        },
         ..RouterConfig::default()
     };
     let rules = Arc::new(RwLock::new(RuleEngine::build(&cfg)));
@@ -1288,7 +1370,7 @@ async fn test_api_endpoints_and_loopback_guard() {
         }
     });
 
-    // 1. GET /status
+    // 1. GET /status (BypassCn initially: chinalist=2, chnroute_v4=1, gfwlist=0)
     let mut c1 = TcpStream::connect(api_addr).await.unwrap();
     c1.write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         .await
@@ -1298,6 +1380,9 @@ async fn test_api_endpoints_and_loopback_guard() {
     assert!(out1.starts_with("HTTP/1.1 200 OK"));
     assert!(out1.contains("Cache-Control: no-store"));
     assert!(out1.contains("\"version\""));
+    assert!(out1.contains("\"routing_mode\":\"bypass-cn\""));
+    assert!(out1.contains("\"chinalist_domains\":2"));
+    assert!(out1.contains("\"gfwlist_domains\":0"));
 
     // 2. GET /test-socks?addr=8.8.8.8:1080 -> MUST reject non-loopback with 400!
     let mut c2 = TcpStream::connect(api_addr).await.unwrap();
@@ -1318,7 +1403,54 @@ async fn test_api_endpoints_and_loopback_guard() {
     assert!(out3.starts_with("HTTP/1.1 200 OK"));
     assert!(out3.contains("\"ok\":true"));
 
-    // 4. Unknown route -> 404
+    // 4. POST /mode?routing_mode=proxy-foreign -> rebuilds RuleEngine (loads gfwlist=3, frees chinalist=0)
+    let mut c_mode = TcpStream::connect(api_addr).await.unwrap();
+    c_mode
+        .write_all(b"POST /mode?routing_mode=proxy-foreign HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out_mode = String::new();
+    c_mode.read_to_string(&mut out_mode).await.unwrap();
+    assert!(out_mode.starts_with("HTTP/1.1 200 OK"), "got: {out_mode}");
+    assert!(out_mode.contains("\"routing_mode\":\"proxy-foreign\""));
+    assert!(out_mode.contains("\"gfwlist_domains\":3"));
+    assert!(out_mode.contains("\"chinalist_domains\":0"));
+    assert!(out_mode.contains("\"chnroute_v4\":0"));
+
+    // Subsequent GET /status reflects updated mode and loaded rulesets
+    let mut c_st = TcpStream::connect(api_addr).await.unwrap();
+    c_st.write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out_st = String::new();
+    c_st.read_to_string(&mut out_st).await.unwrap();
+    assert!(out_st.contains("\"routing_mode\":\"proxy-foreign\""));
+    assert!(out_st.contains("\"gfwlist_domains\":3"));
+    assert!(out_st.contains("\"chinalist_domains\":0"));
+
+    // POST /mode?routing_mode=global -> frees both chinalist and gfwlist
+    let mut c_glob = TcpStream::connect(api_addr).await.unwrap();
+    c_glob
+        .write_all(b"POST /mode?routing_mode=global HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out_glob = String::new();
+    c_glob.read_to_string(&mut out_glob).await.unwrap();
+    assert!(out_glob.starts_with("HTTP/1.1 200 OK"), "got: {out_glob}");
+    assert!(out_glob.contains("\"gfwlist_domains\":0"));
+    assert!(out_glob.contains("\"chinalist_domains\":0"));
+
+    // Invalid mode -> 400 Bad Request
+    let mut c_bad = TcpStream::connect(api_addr).await.unwrap();
+    c_bad
+        .write_all(b"POST /mode?routing_mode=invalid HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out_bad = String::new();
+    c_bad.read_to_string(&mut out_bad).await.unwrap();
+    assert!(out_bad.starts_with("HTTP/1.1 400 Bad Request"), "got: {out_bad}");
+
+    // 5. Unknown route -> 404
     let mut c4 = TcpStream::connect(api_addr).await.unwrap();
     c4.write_all(b"GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         .await
@@ -1326,6 +1458,8 @@ async fn test_api_endpoints_and_loopback_guard() {
     let mut out4 = String::new();
     c4.read_to_string(&mut out4).await.unwrap();
     assert!(out4.starts_with("HTTP/1.1 404 Not Found"));
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

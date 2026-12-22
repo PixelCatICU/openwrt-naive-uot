@@ -194,13 +194,37 @@ pub struct RouterContext {
 
 impl RouterContext {
     pub fn reload_rules(&self) -> crate::router::RuleStats {
-        let new_engine = RuleEngine::build(&self.cfg);
+        let mut cfg = self.cfg.clone();
+        cfg.routing_mode = self.rules.read().unwrap().mode;
+        let new_engine = RuleEngine::build(&cfg);
         let stats = new_engine.stats();
-        {
+        let old_engine = {
             let mut guard = self.rules.write().unwrap();
-            *guard = new_engine;
-        }
+            std::mem::replace(&mut *guard, new_engine)
+        };
+        drop(old_engine);
         self.dns.clear_cache();
+        crate::release_unused_memory_to_os();
+        stats
+    }
+
+    /// Rebuild `RuleEngine` on-the-fly for a new routing mode so newly required rulesets are
+    /// loaded and unused rulesets are immediately freed back to the OS.
+    pub fn set_routing_mode(
+        &self,
+        mode: crate::config::RoutingMode,
+    ) -> crate::router::RuleStats {
+        let mut cfg = self.cfg.clone();
+        cfg.routing_mode = mode;
+        let new_engine = RuleEngine::build(&cfg);
+        let stats = new_engine.stats();
+        let old_engine = {
+            let mut guard = self.rules.write().unwrap();
+            std::mem::replace(&mut *guard, new_engine)
+        };
+        drop(old_engine);
+        self.dns.clear_cache();
+        crate::release_unused_memory_to_os();
         stats
     }
 }

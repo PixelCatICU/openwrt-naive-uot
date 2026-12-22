@@ -95,16 +95,32 @@ impl RuleEngine {
             }
         }
 
-        // 3. Load rule files from rules_dir
+        // 3. Load rule files on-demand based on active RoutingMode (plus any per-device LAN ACL mode)
+        let need_cn_rules = matches!(
+            cfg.routing_mode,
+            RoutingMode::BypassCn | RoutingMode::BypassCnIp
+        ) || cfg
+            .lan_acl
+            .rules
+            .iter()
+            .any(|r| r.policy == LanDevicePolicy::BypassCn);
+
+        let need_gfw_rules = matches!(cfg.routing_mode, RoutingMode::ProxyForeign)
+            || cfg
+                .lan_acl
+                .rules
+                .iter()
+                .any(|r| r.policy == LanDevicePolicy::ProxyForeign);
+
         let dir = Path::new(&cfg.rules.dir);
-        if cfg.rules.enable_chinalist {
+        if need_cn_rules && cfg.rules.enable_chinalist {
             engine.chinalist.load_file(dir.join("chinalist.txt"));
         }
-        if cfg.rules.enable_chnroute {
+        if need_cn_rules && cfg.rules.enable_chnroute {
             engine.chnroute.load_file(dir.join("chnroute.txt"));
             engine.chnroute.load_file(dir.join("chnroute6.txt"));
         }
-        if cfg.rules.enable_gfwlist {
+        if need_gfw_rules && cfg.rules.enable_gfwlist {
             engine.gfwlist.load_file(dir.join("gfwlist.txt"));
         }
         if cfg.rules.enable_adblock {
@@ -136,6 +152,12 @@ impl RuleEngine {
         engine.chinalist.compact();
         engine.gfwlist.compact();
 
+        engine.server_ips.compact();
+        engine.block_ips.compact();
+        engine.direct_ips.compact();
+        engine.proxy_ips.compact();
+        engine.chnroute.compact();
+
         engine.stats = RuleStats {
             chinalist_domains: engine.chinalist.len(),
             chnroute_v4: engine.chnroute.v4_len(),
@@ -151,6 +173,7 @@ impl RuleEngine {
             lan_acl_entries: engine.lan_devices.len(),
         };
 
+        crate::release_unused_memory_to_os();
         engine
     }
 

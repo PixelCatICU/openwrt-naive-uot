@@ -1,6 +1,6 @@
 [package]
 name = "naive-router"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 description = "Lightweight pure-Rust transparent proxy router (TUN/TProxy, Split DNS, SagerNet UoT v1/v2) for OpenWrt + klzgrad/naiveproxy + PixelCatICU/forwardproxy"
 license = "Apache-2.0"

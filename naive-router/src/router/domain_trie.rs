@@ -155,7 +155,7 @@ impl FlatStringSet {
         comp + extra
     }
 
-    fn compact(&mut self) {
+    fn compact(&mut self, prune_subdomains: bool) {
         let stg_count = self.staging_offsets.len().saturating_sub(1);
         if stg_count == 0 {
             self.staging_bytes = Vec::new();
@@ -196,6 +196,38 @@ impl FlatStringSet {
         spans.dedup_by(|a, b| {
             all_bytes[a.0 as usize..a.1 as usize] == all_bytes[b.0 as usize..b.1 as usize]
         });
+
+        // O(N) subdomain pruning on sorted reversed-label suffix entries:
+        // If `com.example` is kept, any descendant `com.example.a`, `com.example.a.b` is redundant.
+        // Maintain a small prefix-ancestor stack so hyphenated siblings (`'-'` = 0x2D < `'.'` = 0x2E,
+        // e.g. `com.example-cdn` sorting between `com.example` and `com.example.a`) cannot mask pruning.
+        if prune_subdomains && spans.len() > 1 {
+            let mut write = 0usize;
+            let mut prefix_stack: Vec<(u32, u32)> = Vec::new();
+            for read in 0..spans.len() {
+                let span = spans[read];
+                let cur = &all_bytes[span.0 as usize..span.1 as usize];
+                while let Some(&(p0, p1)) = prefix_stack.last() {
+                    let parent = &all_bytes[p0 as usize..p1 as usize];
+                    if cur.starts_with(parent) {
+                        break;
+                    }
+                    prefix_stack.pop();
+                }
+                let is_redundant_child = if let Some(&(p0, p1)) = prefix_stack.last() {
+                    let parent = &all_bytes[p0 as usize..p1 as usize];
+                    cur.len() > parent.len() && cur[parent.len()] == b'.'
+                } else {
+                    false
+                };
+                if !is_redundant_child {
+                    spans[write] = span;
+                    write += 1;
+                    prefix_stack.push(span);
+                }
+            }
+            spans.truncate(write);
+        }
 
         let total_bytes: usize = spans.iter().map(|&(s, e)| (e - s) as usize).sum();
         let mut new_bytes = Vec::with_capacity(total_bytes);
@@ -292,11 +324,13 @@ impl DomainMatcher {
         self.suffix.is_empty() && self.exact.is_empty() && self.keywords.is_empty()
     }
 
-    /// Sort, deduplicate, and repack all domain tables into contiguous zero-slack arenas.
+    /// Sort, deduplicate, prune redundant subdomains, and repack all domain tables into
+    /// contiguous zero-slack arenas, then hint the allocator to release freed staging pages.
     pub fn compact(&mut self) {
-        self.suffix.compact();
-        self.exact.compact();
+        self.suffix.compact(true);
+        self.exact.compact(false);
         self.keywords.shrink_to_fit();
+        crate::release_unused_memory_to_os();
     }
 
     /// Estimated heap memory consumption (in bytes) across all internal arenas and buffers.
@@ -710,5 +744,63 @@ mod tests {
         // >256-byte input must safely fall back to heap without panic
         let long_domain = format!("{}.qq.com", "a".repeat(260));
         assert!(m.matches(&long_domain));
+    }
+
+    #[test]
+    fn test_subdomain_pruning_preserves_matching_and_excludes_exact() {
+        let mut m = DomainMatcher::new();
+        m.add_suffix("example.com");
+        m.add_suffix("a.example.com");
+        m.add_suffix("b.a.example.com");
+        m.add_suffix("example2.com");
+        m.compact();
+
+        assert_eq!(m.len(), 2, "expected redundant subdomains pruned to 2 entries");
+        assert!(m.matches("example.com"));
+        assert!(m.matches("a.example.com"));
+        assert!(m.matches("b.a.example.com"));
+        assert!(m.matches("c.b.a.example.com"));
+        assert!(m.matches("example2.com"));
+        assert!(m.matches("sub.example2.com"));
+        assert!(!m.matches("notexample.com"));
+        assert!(!m.matches("example.com.evil.org"));
+
+        // Hyphenated sibling (`'-'` < `'.'`) MUST NOT prevent pruning children of `example.com`
+        let mut m2 = DomainMatcher::new();
+        m2.add_suffix("example.com");
+        m2.add_suffix("example-cdn.com");
+        m2.add_suffix("sub.example-cdn.com");
+        m2.add_suffix("a.example.com");
+        m2.add_suffix("deep.a.example.com");
+        m2.compact();
+
+        assert_eq!(m2.len(), 2, "expected only example.com and example-cdn.com kept");
+        assert!(m2.matches("example.com"));
+        assert!(m2.matches("deep.a.example.com"));
+        assert!(m2.matches("example-cdn.com"));
+        assert!(m2.matches("sub.example-cdn.com"));
+        assert!(!m2.matches("other-example.com"));
+
+        // Incremental compact: adding parent later must prune previously compacted child
+        let mut inc = DomainMatcher::new();
+        inc.add_suffix("a.example.com");
+        inc.compact();
+        assert_eq!(inc.len(), 1);
+        inc.add_suffix("example.com");
+        inc.compact();
+        assert_eq!(inc.len(), 1);
+        assert!(inc.matches("example.com"));
+        assert!(inc.matches("a.example.com"));
+        assert!(inc.matches("z.example.com"));
+
+        // Exact table MUST NOT prune subdomains (exact matching is distinct from suffix)
+        let mut ex = DomainMatcher::new();
+        ex.add_exact("example.com");
+        ex.add_exact("a.example.com");
+        ex.compact();
+        assert_eq!(ex.len(), 2);
+        assert!(ex.matches("example.com"));
+        assert!(ex.matches("a.example.com"));
+        assert!(!ex.matches("b.example.com"));
     }
 }

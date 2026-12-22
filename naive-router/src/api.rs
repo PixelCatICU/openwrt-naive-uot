@@ -108,12 +108,15 @@ pub async fn handle_http_api(ctx: Arc<RouterContext>, mut stream: TcpStream) -> 
 
     let (status_line, body) = match (method, path) {
         ("GET", "/status") => {
-            let rules_stats = ctx.rules.read().unwrap().stats();
+            let (routing_mode, rules_stats) = {
+                let engine = ctx.rules.read().unwrap();
+                (engine.mode, engine.stats())
+            };
             let resp = StatusResponse {
                 version: env!("CARGO_PKG_VERSION"),
                 uptime_secs: ctx.stats.start_time.elapsed().as_secs(),
                 proxy_mode: ctx.cfg.proxy_mode,
-                routing_mode: ctx.cfg.routing_mode,
+                routing_mode,
                 dns_mode: ctx.cfg.dns.mode,
                 ipv6: ctx.cfg.ipv6,
                 udp_enabled: ctx.cfg.udp_enabled,
@@ -136,6 +139,29 @@ pub async fn handle_http_api(ctx: Arc<RouterContext>, mut stream: TcpStream) -> 
                 "200 OK",
                 serde_json::json!({ "ok": true, "rules": stats }).to_string(),
             )
+        }
+        ("POST", "/mode") | ("GET", "/mode") => {
+            let raw_mode = query_param(query, "routing_mode")
+                .or_else(|| query_param(query, "mode"))
+                .unwrap_or_default();
+            match parse_routing_mode(&raw_mode) {
+                Some(mode) => {
+                    let stats = ctx.set_routing_mode(mode);
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "ok": true,
+                            "routing_mode": mode,
+                            "rules": stats
+                        })
+                        .to_string(),
+                    )
+                }
+                None => (
+                    "400 Bad Request",
+                    serde_json::json!({ "ok": false, "error": "invalid routing_mode" }).to_string(),
+                ),
+            }
         }
         ("GET", "/probe") => {
             let resp = run_probes(&ctx).await;
@@ -372,6 +398,19 @@ async fn probe_proxy_uot(socks: &str, uot_version: u8) -> ProbeItem {
             latency_ms: 0,
             detail: "UoT probe timeout".to_string(),
         },
+    }
+}
+
+fn parse_routing_mode(raw: &str) -> Option<crate::config::RoutingMode> {
+    use crate::config::RoutingMode;
+    match raw.trim() {
+        "bypass-cn" => Some(RoutingMode::BypassCn),
+        "proxy-foreign" => Some(RoutingMode::ProxyForeign),
+        "global" => Some(RoutingMode::Global),
+        "bypass-cn-ip" => Some(RoutingMode::BypassCnIp),
+        "custom" => Some(RoutingMode::Custom),
+        "direct" => Some(RoutingMode::Direct),
+        _ => None,
     }
 }
 
