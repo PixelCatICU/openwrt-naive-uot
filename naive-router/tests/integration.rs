@@ -15,7 +15,7 @@ use naive_router::inbound::tun::stack::{
     TcpBridgeShared, TunStack, VirtualTcpStream,
 };
 use naive_router::inbound::{
-    relay_tcp, RouterContext, TrafficStats, UdpRelayPool, UpstreamManager,
+    relay_tcp, DirectDnsCache, RouterContext, TrafficStats, UdpRelayPool, UpstreamManager,
 };
 use naive_router::router::{Action, RuleEngine};
 use naive_router::sniff::{is_quic_initial, sniff_tcp, SniffResult};
@@ -1174,6 +1174,7 @@ async fn test_fakeip_anti_ssrf_never_leaks_to_upstream() {
         cfg,
         rules,
         dns,
+        direct_dns_cache: DirectDnsCache::new(),
         upstream,
         stats: Arc::new(TrafficStats::default()),
     });
@@ -1263,6 +1264,7 @@ async fn test_mixed_inbound_http_absolute_uri_rewrite_and_socks5_errors() {
         cfg,
         rules,
         dns,
+        direct_dns_cache: DirectDnsCache::new(),
         upstream,
         stats: Arc::new(TrafficStats::default()),
     });
@@ -1354,6 +1356,7 @@ async fn test_api_endpoints_and_loopback_guard() {
         cfg,
         rules,
         dns,
+        direct_dns_cache: DirectDnsCache::new(),
         upstream,
         stats: Arc::new(TrafficStats::default()),
     });

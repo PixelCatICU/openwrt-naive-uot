@@ -2,8 +2,8 @@ use naive_router::api::serve_api;
 use naive_router::config::{ProxyMode, RouterConfig};
 use naive_router::dns::SplitDnsService;
 use naive_router::inbound::{
-    mixed::serve_mixed, tproxy::serve_tproxy, tun::serve_tun, RouterContext, TrafficStats,
-    UpstreamManager,
+    mixed::serve_mixed, tproxy::serve_tproxy, tun::serve_tun, DirectDnsCache, RouterContext,
+    TrafficStats, UpstreamManager,
 };
 use naive_router::router::RuleEngine;
 use naive_router::uri::parse_import_text;
@@ -139,6 +139,7 @@ async fn run_daemon(cfg: RouterConfig) {
         cfg: cfg.clone(),
         rules,
         dns: dns.clone(),
+        direct_dns_cache: DirectDnsCache::new(),
         upstream,
         stats: Arc::new(TrafficStats::default()),
     });

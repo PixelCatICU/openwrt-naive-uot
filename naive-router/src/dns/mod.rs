@@ -111,6 +111,57 @@ impl SplitDnsService {
         None
     }
 
+    /// Resolve all direct IP addresses (IPv4 and optionally IPv6) via CN UDP DNS (`SO_MARK`)
+    /// so Happy Eyeballs can race IPv4/IPv6 without looping through local FakeIP DNS.
+    pub async fn resolve_direct_ips(&self, domain: &str, include_v6: bool) -> Vec<IpAddr> {
+        let req4 = build_query(self.alloc_txid(), domain, QTYPE_A);
+        let (res4, res6) = if include_v6 {
+            let req6 = build_query(self.alloc_txid(), domain, QTYPE_AAAA);
+            let mut f4 = Box::pin(self.query_cn_udp(&req4));
+            let mut f6 = Box::pin(self.query_cn_udp(&req6));
+            tokio::select! {
+                r4 = &mut f4 => {
+                    match r4 {
+                        Ok(resp4) if !extract_answer_ips(&resp4).is_empty() => {
+                            let r6 = tokio::time::timeout(Duration::from_millis(50), f6)
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
+                            (Some(resp4), r6)
+                        }
+                        other => (other.ok(), f6.await.ok()),
+                    }
+                }
+                r6 = &mut f6 => {
+                    match r6 {
+                        Ok(resp6) if !extract_answer_ips(&resp6).is_empty() => {
+                            let r4 = tokio::time::timeout(Duration::from_millis(100), f4)
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
+                            (r4, Some(resp6))
+                        }
+                        other => (f4.await.ok(), other.ok()),
+                    }
+                }
+            }
+        } else {
+            (self.query_cn_udp(&req4).await.ok(), None)
+        };
+
+        let mut ips = Vec::new();
+        for resp in [res4, res6].into_iter().flatten() {
+            for ip in extract_answer_ips(&resp) {
+                let ip = crate::socks5::normalize_ip(ip);
+                if !self.is_blocked_fakeip_leak(ip) && !ips.contains(&ip) {
+                    self.realip_cache.insert(ip, domain);
+                    ips.push(ip);
+                }
+            }
+        }
+        ips
+    }
+
     /// Resolve a domain directly via CN UDP DNS (with `SO_MARK`) to avoid looping through local FakeIP DNS.
     pub async fn resolve_direct_ip(&self, domain: &str, prefer_v6: bool) -> Option<IpAddr> {
         let qtype = if prefer_v6 { QTYPE_AAAA } else { QTYPE_A };

@@ -33,41 +33,83 @@ pub async fn serve_mixed(ctx: Arc<RouterContext>) -> io::Result<()> {
 }
 
 /// Handle a single connected mixed SOCKS5/HTTP client stream (exposed for integration testing).
+/// Performs a single-read first-packet peek to avoid an extra 1-byte read syscall per connection.
 pub async fn handle_mixed_client(
     ctx: Arc<RouterContext>,
     mut stream: TcpStream,
     src_ip: IpAddr,
 ) -> io::Result<()> {
-    let mut first = [0u8; 1];
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first))
+    let mut initial = [0u8; 2048];
+    let n = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read(&mut initial))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mixed inbound read timeout"))??;
-    if first[0] == 0x05 {
-        handle_socks5_inbound(ctx, stream, src_ip).await
-    } else {
-        handle_http_inbound(ctx, stream, src_ip, first[0]).await
+    if n == 0 {
+        return Ok(());
     }
+    if initial[0] == 0x05 {
+        handle_socks5_inbound(ctx, stream, src_ip, &initial[..n]).await
+    } else {
+        handle_http_inbound(ctx, stream, src_ip, &initial[..n]).await
+    }
+}
+
+async fn read_exact_buffered(
+    stream: &mut TcpStream,
+    pre: &[u8],
+    cursor: &mut usize,
+    out: &mut [u8],
+    deadline: tokio::time::Instant,
+    timeout_msg: &'static str,
+) -> io::Result<()> {
+    let mut filled = 0;
+    if *cursor < pre.len() {
+        let take = (pre.len() - *cursor).min(out.len());
+        out[..take].copy_from_slice(&pre[*cursor..*cursor + take]);
+        *cursor += take;
+        filled = take;
+    }
+    if filled < out.len() {
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut out[filled..]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, timeout_msg))??;
+    }
+    Ok(())
 }
 
 async fn handle_socks5_inbound(
     ctx: Arc<RouterContext>,
     mut stream: TcpStream,
     src_ip: IpAddr,
+    initial: &[u8],
 ) -> io::Result<()> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut cursor = 1usize; // initial[0] == 0x05 already inspected
 
     let mut nmethods = [0u8; 1];
-    tokio::time::timeout_at(deadline, stream.read_exact(&mut nmethods))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 greeting timeout"))??;
+    read_exact_buffered(
+        &mut stream,
+        initial,
+        &mut cursor,
+        &mut nmethods,
+        deadline,
+        "SOCKS5 greeting timeout",
+    )
+    .await?;
     if nmethods[0] == 0 {
         let _ = stream.write_all(&[0x05, 0xff]).await;
         return Ok(());
     }
-    let mut methods = vec![0u8; nmethods[0] as usize];
-    tokio::time::timeout_at(deadline, stream.read_exact(&mut methods))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 methods timeout"))??;
+    let mut methods_buf = [0u8; 255];
+    let methods = &mut methods_buf[..nmethods[0] as usize];
+    read_exact_buffered(
+        &mut stream,
+        initial,
+        &mut cursor,
+        methods,
+        deadline,
+        "SOCKS5 methods timeout",
+    )
+    .await?;
 
     // RFC 1928: only accept NO AUTHENTICATION REQUIRED (0x00)
     if !methods.contains(&0x00) {
@@ -79,9 +121,15 @@ async fn handle_socks5_inbound(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 greeting write timeout"))??;
 
     let mut hdr = [0u8; 4];
-    tokio::time::timeout_at(deadline, stream.read_exact(&mut hdr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 request timeout"))??;
+    read_exact_buffered(
+        &mut stream,
+        initial,
+        &mut cursor,
+        &mut hdr,
+        deadline,
+        "SOCKS5 request timeout",
+    )
+    .await?;
     if hdr[0] != 0x05 {
         return Ok(());
     }
@@ -95,9 +143,15 @@ async fn handle_socks5_inbound(
     let target = match hdr[3] {
         0x01 => {
             let mut b = [0u8; 6];
-            tokio::time::timeout_at(deadline, stream.read_exact(&mut b))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 addr timeout"))??;
+            read_exact_buffered(
+                &mut stream,
+                initial,
+                &mut cursor,
+                &mut b,
+                deadline,
+                "SOCKS5 addr timeout",
+            )
+            .await?;
             TargetAddr::Ip(SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])),
                 u16::from_be_bytes([b[4], b[5]]),
@@ -105,9 +159,15 @@ async fn handle_socks5_inbound(
         }
         0x04 => {
             let mut b = [0u8; 18];
-            tokio::time::timeout_at(deadline, stream.read_exact(&mut b))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 addr timeout"))??;
+            read_exact_buffered(
+                &mut stream,
+                initial,
+                &mut cursor,
+                &mut b,
+                deadline,
+                "SOCKS5 addr timeout",
+            )
+            .await?;
             let mut oct = [0u8; 16];
             oct.copy_from_slice(&b[..16]);
             TargetAddr::Ip(SocketAddr::new(
@@ -117,25 +177,44 @@ async fn handle_socks5_inbound(
         }
         0x03 => {
             let mut len = [0u8; 1];
-            tokio::time::timeout_at(deadline, stream.read_exact(&mut len))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 domain timeout"))??;
+            read_exact_buffered(
+                &mut stream,
+                initial,
+                &mut cursor,
+                &mut len,
+                deadline,
+                "SOCKS5 domain timeout",
+            )
+            .await?;
             if len[0] == 0 {
                 let _ = stream
                     .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await;
                 return Ok(());
             }
-            let mut dom = vec![0u8; len[0] as usize];
-            tokio::time::timeout_at(deadline, stream.read_exact(&mut dom))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 domain timeout"))??;
+            let mut dom_buf = [0u8; 255];
+            let dom = &mut dom_buf[..len[0] as usize];
+            read_exact_buffered(
+                &mut stream,
+                initial,
+                &mut cursor,
+                dom,
+                deadline,
+                "SOCKS5 domain timeout",
+            )
+            .await?;
             let mut p = [0u8; 2];
-            tokio::time::timeout_at(deadline, stream.read_exact(&mut p))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 port timeout"))??;
+            read_exact_buffered(
+                &mut stream,
+                initial,
+                &mut cursor,
+                &mut p,
+                deadline,
+                "SOCKS5 port timeout",
+            )
+            .await?;
             TargetAddr::Domain(
-                String::from_utf8_lossy(&dom).into_owned(),
+                String::from_utf8_lossy(dom).into_owned(),
                 u16::from_be_bytes(p),
             )
         }
@@ -154,17 +233,23 @@ async fn handle_socks5_inbound(
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 reply write timeout"))??;
-    relay_tcp(ctx, Some(src_ip), target, stream, Vec::new()).await
+    let leftover = if cursor < initial.len() {
+        initial[cursor..].to_vec()
+    } else {
+        Vec::new()
+    };
+    relay_tcp(ctx, Some(src_ip), target, stream, leftover).await
 }
 
 async fn handle_http_inbound(
     ctx: Arc<RouterContext>,
     mut stream: TcpStream,
     src_ip: IpAddr,
-    first_byte: u8,
+    initial: &[u8],
 ) -> io::Result<()> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let mut buf = vec![first_byte];
+    let mut buf = Vec::with_capacity(initial.len().max(256));
+    buf.extend_from_slice(initial);
     let mut tmp = [0u8; 2048];
     let mut hdr_end_pos = None;
 
