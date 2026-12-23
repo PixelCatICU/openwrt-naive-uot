@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "naive-router"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "libc",
  "serde",
