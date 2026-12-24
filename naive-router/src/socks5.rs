@@ -154,6 +154,21 @@ pub async fn dial_direct_happy_eyeballs(
     so_mark: u32,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
+    dial_happy_eyeballs_with(addrs, timeout, move |addr, rem| {
+        dial_direct_tcp(addr, so_mark, rem)
+    })
+    .await
+}
+
+async fn dial_happy_eyeballs_with<F, Fut>(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+    dial: F,
+) -> io::Result<TcpStream>
+where
+    F: Fn(SocketAddr, Duration) -> Fut + Copy + Send + 'static,
+    Fut: std::future::Future<Output = io::Result<TcpStream>> + Send + 'static,
+{
     let candidates = interleave_happy_eyeballs(addrs);
     if candidates.is_empty() {
         return Err(io::Error::new(
@@ -162,7 +177,7 @@ pub async fn dial_direct_happy_eyeballs(
         ));
     }
     if candidates.len() == 1 {
-        return dial_direct_tcp(candidates[0], so_mark, timeout).await;
+        return dial(candidates[0], timeout).await;
     }
 
     let deadline = tokio::time::Instant::now() + timeout;
@@ -173,7 +188,7 @@ pub async fn dial_direct_happy_eyeballs(
     // Launch first candidate immediately
     let first_addr = candidates[next_idx];
     next_idx += 1;
-    set.spawn(async move { dial_direct_tcp(first_addr, so_mark, timeout).await });
+    set.spawn(async move { dial(first_addr, timeout).await });
 
     while next_idx < candidates.len() || !set.is_empty() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -189,7 +204,7 @@ pub async fn dial_direct_happy_eyeballs(
             if set.is_empty() {
                 let addr = candidates[next_idx];
                 next_idx += 1;
-                set.spawn(async move { dial_direct_tcp(addr, so_mark, remaining).await });
+                set.spawn(async move { dial(addr, remaining).await });
                 continue;
             }
             let stagger = HAPPY_EYEBALLS_DELAY.min(remaining);
@@ -205,7 +220,7 @@ pub async fn dial_direct_happy_eyeballs(
                     if !rem.is_zero() && next_idx < candidates.len() {
                         let addr = candidates[next_idx];
                         next_idx += 1;
-                        set.spawn(async move { dial_direct_tcp(addr, so_mark, rem).await });
+                        set.spawn(async move { dial(addr, rem).await });
                     }
                 }
                 Ok(Some(Err(join_err))) => {
@@ -218,7 +233,7 @@ pub async fn dial_direct_happy_eyeballs(
                     if !rem.is_zero() && next_idx < candidates.len() {
                         let addr = candidates[next_idx];
                         next_idx += 1;
-                        set.spawn(async move { dial_direct_tcp(addr, so_mark, rem).await });
+                        set.spawn(async move { dial(addr, rem).await });
                     }
                 }
             }
@@ -467,20 +482,31 @@ mod tests {
             sock.write_all(b"ok").await.unwrap();
         });
 
-        // TEST-NET-1 (RFC 5737) either hangs (triggers 150ms race) or fails fast with ENETUNREACH
-        let blackhole: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        // Distinct candidate 0 that stalls forever (simulates a blackholed remote IP deterministically
+        // without relying on host routing tables or being intercepted by an active host TUN).
+        let stalled_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            good_addr.port().wrapping_add(1).max(1),
+        );
         let t0 = Instant::now();
-        let mut stream = dial_direct_happy_eyeballs(
-            &[blackhole, good_addr],
-            0,
+        let mut stream = dial_happy_eyeballs_with(
+            &[stalled_addr, good_addr],
             Duration::from_secs(3),
+            move |addr, rem| async move {
+                if addr == stalled_addr {
+                    std::future::pending::<io::Result<TcpStream>>().await
+                } else {
+                    dial_direct_tcp(addr, 0, rem).await
+                }
+            },
         )
         .await
-        .expect("happy eyeballs should race past blackhole to live candidate");
+        .expect("happy eyeballs should race past stalled candidate to live candidate");
+        let elapsed = t0.elapsed();
+        assert_eq!(stream.peer_addr().unwrap(), good_addr);
         assert!(
-            t0.elapsed() < Duration::from_secs(1),
-            "Happy Eyeballs fallback took too long: {:?}",
-            t0.elapsed()
+            elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(1),
+            "Happy Eyeballs fallback elapsed ({elapsed:?}) should reflect ~150ms stagger"
         );
 
         let mut buf = [0u8; 2];

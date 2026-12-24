@@ -52,7 +52,7 @@ opkg install /tmp/naiveproxy_*.ipk
 ```
 
 ### 3. LuCI 界面向导
-登录 OpenWrt LuCI → **服务 → NaiveProxy UoT**：
+登录 OpenWrt LuCI → **服务 → Naive UoT**：
 1. **自动更新**：若未离线安装 `naiveproxy_*.ipk`，点击 **一键安装 / 更新 naive 内核**，再点击 **一键更新全部黑白名单**；
 2. **节点管理**：点击 **一键导入** 粘贴 `PixelCatICU/forwardproxy` 导出的 `naive+https://...` 链接或 JSON（也可手动填写），点击测速确认连通；
 3. **总览**：点击顶部 **开启总开关（启用透明代理）**，可随时一键切换 **绕过大陆 / 全局上网 / 仅代理外网** 并执行国内直连、外网 TCP、外网 UDP (UoT) 三项连通性检测。

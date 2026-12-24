@@ -1,6 +1,6 @@
 {
 	"luci-app-naive-uot": {
-		"description": "Grant LuCI access to NaiveProxy UoT configuration and management",
+		"description": "Grant LuCI access to Naive UoT configuration and management",
 		"read": {
 			"uci": [ "naive-uot" ],
 			"ubus": {

@@ -1,6 +1,6 @@
 {
 	"admin/services/naive-uot": {
-		"title": "NaiveProxy UoT",
+		"title": "Naive UoT",
 		"order": 60,
 		"action": {
 			"type": "firstchild"

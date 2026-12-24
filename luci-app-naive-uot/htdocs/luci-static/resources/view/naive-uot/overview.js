@@ -681,7 +681,7 @@ return view.extend({
 			E('div', { 'class': 'sr-header' }, [
 				E('div', {}, [
 					E('h2', { 'class': 'sr-header-title' }, [
-						E('span', {}, _('NaiveProxy + UoT')),
+						E('span', {}, _('Naive UoT')),
 						E('span', { 'class': 'sr-badge sr-badge-blue' }, 'OpenWrt')
 					]),
 					E('div', { 'class': 'sr-header-sub' },
