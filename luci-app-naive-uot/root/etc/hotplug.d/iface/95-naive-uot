@@ -3,5 +3,19 @@
 [ "${INTERFACE:-}" = "loopback" ] && exit 0
 ENABLED="$(uci -q get naive-uot.main.enabled || echo 0)"
 [ "$ENABLED" = "1" ] || exit 0
-pidof naive-router >/dev/null 2>&1 || pgrep -x naive-router >/dev/null 2>&1 || exit 0
+router_up=0
+if command -v pidof >/dev/null 2>&1 && pidof naive-router >/dev/null 2>&1; then
+	router_up=1
+elif command -v pgrep >/dev/null 2>&1 && pgrep -x naive-router >/dev/null 2>&1; then
+	router_up=1
+else
+	for _p in /proc/[0-9]*/cmdline; do
+		[ -r "$_p" ] || continue
+		if tr '\0' ' ' < "$_p" 2>/dev/null | grep -qE '(^|/)naive-router([[:space:]]|$)'; then
+			router_up=1
+			break
+		fi
+	done
+fi
+[ "$router_up" = "1" ] || exit 0
 /usr/share/naive-uot/firewall.sh restart >/dev/null 2>&1 || true

@@ -10,7 +10,7 @@ RULES_DIR="/etc/naive-uot/rules"
 META_DIR="/etc/naive-uot/rules/.meta"
 LOG_FILE="/tmp/naive-uot-update.log"
 TMP_DIR="/tmp/naive-uot-upd"
-PKG_VERSION="1.2.1"
+PKG_VERSION="1.2.2"
 
 mkdir -p "$RULES_DIR" "$META_DIR" "$TMP_DIR"
 
@@ -106,7 +106,32 @@ apply_mirror() {
 }
 
 is_router_running() {
-	pidof naive-router >/dev/null 2>&1 || pgrep -x naive-router >/dev/null 2>&1
+	if command -v pidof >/dev/null 2>&1 && pidof naive-router >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v pgrep >/dev/null 2>&1 && pgrep -x naive-router >/dev/null 2>&1; then
+		return 0
+	fi
+	for _p in /proc/[0-9]*/cmdline; do
+		[ -r "$_p" ] || continue
+		if tr '\0' ' ' < "$_p" 2>/dev/null | grep -qE '(^|/)naive-router([[:space:]]|$)'; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+is_naive_running() {
+	if command -v pgrep >/dev/null 2>&1 && pgrep -f "/var/etc/naive-uot/naive.json" >/dev/null 2>&1; then
+		return 0
+	fi
+	for _p in /proc/[0-9]*/cmdline; do
+		[ -r "$_p" ] || continue
+		if tr '\0' ' ' < "$_p" 2>/dev/null | grep -q '/var/etc/naive-uot/naive\.json'; then
+			return 0
+		fi
+	done
+	return 1
 }
 
 download_file() {
@@ -125,7 +150,7 @@ download_file() {
 				return 0
 			fi
 		fi
-		if [ "$use_local" = "1" ] && pgrep -f "/var/etc/naive-uot/naive.json" >/dev/null 2>&1; then
+		if [ "$use_local" = "1" ] && is_naive_running; then
 			if curl -fsSL --connect-timeout 10 --max-time 90 --socks5-hostname "127.0.0.1:${socks_port}" -o "$dest" "$raw_url" 2>/dev/null; then
 				return 0
 			fi
@@ -431,7 +456,7 @@ install_and_verify_naive_bin() {
 		log "Restarting naive-uot to verify new naive binary..."
 		/etc/init.d/naive-uot restart >/dev/null 2>&1 || true
 		sleep 3
-		if ! pgrep -f "/var/etc/naive-uot/naive.json" >/dev/null 2>&1; then
+		if ! is_naive_running; then
 			log "ERROR: naive failed to start after upgrade; rolling back to backup!"
 			if [ -x "${naive_bin}.bak" ]; then
 				mv -f "${naive_bin}.bak" "$naive_bin"

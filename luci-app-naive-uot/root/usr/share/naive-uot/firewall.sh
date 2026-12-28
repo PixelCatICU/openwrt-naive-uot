@@ -227,6 +227,9 @@ fw_start() {
 	esac
 	ROUTING_MODE="$(uci -q get naive-uot.main.routing_mode || echo bypass-cn)"
 	IPV6="$(uci -q get naive-uot.main.ipv6 || echo 1)"
+	if [ "$IPV6" = "1" ] && [ ! -d /proc/sys/net/ipv6 ]; then
+		IPV6="0"
+	fi
 	UDP_ENABLED="$(uci -q get naive-uot.main.udp_enabled || echo 1)"
 	KERNEL_CN_BYPASS="$(uci -q get naive-uot.main.kernel_cn_bypass || echo 1)"
 	SO_MARK="$(san_uint "$(uci -q get naive-uot.main.so_mark || echo 255)" 255 0 4294967295)"

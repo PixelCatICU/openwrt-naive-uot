@@ -104,7 +104,32 @@ is_valid_rule_name() {
 }
 
 is_router_running() {
-	pidof naive-router >/dev/null 2>&1 || pgrep -x naive-router >/dev/null 2>&1
+	if command -v pidof >/dev/null 2>&1 && pidof naive-router >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v pgrep >/dev/null 2>&1 && pgrep -x naive-router >/dev/null 2>&1; then
+		return 0
+	fi
+	for _p in /proc/[0-9]*/cmdline; do
+		[ -r "$_p" ] || continue
+		if tr '\0' ' ' < "$_p" 2>/dev/null | grep -qE '(^|/)naive-router([[:space:]]|$)'; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+is_naive_running() {
+	if command -v pgrep >/dev/null 2>&1 && pgrep -f "/var/etc/naive-uot/naive.json" >/dev/null 2>&1; then
+		return 0
+	fi
+	for _p in /proc/[0-9]*/cmdline; do
+		[ -r "$_p" ] || continue
+		if tr '\0' ' ' < "$_p" 2>/dev/null | grep -q '/var/etc/naive-uot/naive\.json'; then
+			return 0
+		fi
+	done
+	return 1
 }
 
 get_api_port() {
@@ -197,7 +222,7 @@ EOF
 				naive_exists="false"
 				naive_ver="not installed"
 				router_ver="not installed"
-				pgrep -f "/var/etc/naive-uot/naive.json" >/dev/null 2>&1 && naive_running="true"
+				is_naive_running && naive_running="true"
 				is_router_running && router_running="true"
 				case "$naive_bin" in
 					/*)
@@ -344,7 +369,7 @@ EOF
 				fi
 				active="$(uci -q get naive-uot.main.active_node || echo '')"
 				api_port="$(get_api_port)"
-				if [ "$sec" = "$active" ] && is_router_running && pgrep -f "/var/etc/naive-uot/naive.json" >/dev/null 2>&1; then
+				if [ "$sec" = "$active" ] && is_router_running && is_naive_running; then
 					primary_port="$(san_uint "$(uci -q get naive-uot.main.local_socks_port || echo 1080)" 1080 1 65535)"
 					res="$(http_get_local "http://127.0.0.1:${api_port}/test-socks?addr=127.0.0.1:${primary_port}")"
 					if [ "$res" = "{}" ]; then

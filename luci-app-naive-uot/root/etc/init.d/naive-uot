@@ -23,7 +23,19 @@ cancel_poststart() {
 }
 
 is_router_running() {
-	pidof naive-router >/dev/null 2>&1 || pgrep -x naive-router >/dev/null 2>&1
+	if command -v pidof >/dev/null 2>&1 && pidof naive-router >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v pgrep >/dev/null 2>&1 && pgrep -x naive-router >/dev/null 2>&1; then
+		return 0
+	fi
+	for _p in /proc/[0-9]*/cmdline; do
+		[ -r "$_p" ] || continue
+		if tr '\0' ' ' < "$_p" 2>/dev/null | grep -qE '(^|/)naive-router([[:space:]]|$)'; then
+			return 0
+		fi
+	done
+	return 1
 }
 
 setup_dnsmasq() {
@@ -172,8 +184,8 @@ start_service() {
 	fi
 
 	# Generate configs from UCI
-	if ! "${SHARE_DIR}/gen_config.sh"; then
-		logger -t naive-uot -p user.err "failed to generate config from UCI"
+	if ! gen_err="$("${SHARE_DIR}/gen_config.sh" 2>&1)"; then
+		logger -t naive-uot -p user.err "failed to generate config from UCI: ${gen_err}"
 		return 1
 	fi
 

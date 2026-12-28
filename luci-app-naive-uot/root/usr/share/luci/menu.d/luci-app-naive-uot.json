@@ -11,7 +11,7 @@
 		}
 	},
 	"admin/services/naive-uot/overview": {
-		"title": "Overview",
+		"title": "总览",
 		"order": 10,
 		"action": {
 			"type": "view",
@@ -19,7 +19,7 @@
 		}
 	},
 	"admin/services/naive-uot/nodes": {
-		"title": "Nodes",
+		"title": "节点管理",
 		"order": 20,
 		"action": {
 			"type": "view",
@@ -27,7 +27,7 @@
 		}
 	},
 	"admin/services/naive-uot/settings": {
-		"title": "Settings",
+		"title": "基本设置",
 		"order": 30,
 		"action": {
 			"type": "view",
@@ -35,7 +35,7 @@
 		}
 	},
 	"admin/services/naive-uot/routing": {
-		"title": "Routing & Lists",
+		"title": "分流与黑白名单",
 		"order": 40,
 		"action": {
 			"type": "view",
@@ -43,7 +43,7 @@
 		}
 	},
 	"admin/services/naive-uot/update": {
-		"title": "Auto-Update",
+		"title": "自动更新",
 		"order": 50,
 		"action": {
 			"type": "view",
@@ -51,7 +51,7 @@
 		}
 	},
 	"admin/services/naive-uot/logs": {
-		"title": "Logs",
+		"title": "运行日志",
 		"order": 60,
 		"action": {
 			"type": "view",

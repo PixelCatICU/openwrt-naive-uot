@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 1.2.1)'
+        description: 'Release version (e.g. 1.2.2)'
         required: false
-        default: '1.2.1'
+        default: '1.2.2'
 
 permissions:
   contents: write
@@ -51,6 +51,8 @@ jobs:
           bash -n scripts/build-ipk.sh
           bash -n scripts/install-apk-tools.sh
           bash -n scripts/build-apk.sh
+          bash -n scripts/test-gen-config.sh
+          bash scripts/test-gen-config.sh
           python3 -m json.tool luci-app-naive-uot/root/usr/share/rpcd/acl.d/luci-app-naive-uot.json >/dev/null
           python3 -m json.tool luci-app-naive-uot/root/usr/share/luci/menu.d/luci-app-naive-uot.json >/dev/null
 

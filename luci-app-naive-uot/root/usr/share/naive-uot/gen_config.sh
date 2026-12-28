@@ -2,13 +2,14 @@
 # Generate /var/etc/naive-uot/naive.json and /var/etc/naive-uot/router.json from UCI config.
 # POSIX /bin/sh compatible (BusyBox ash).
 
-set -eu
+set -e
 
-RUN_DIR="/var/etc/naive-uot"
-RULES_DIR="/etc/naive-uot/rules"
+RUN_DIR="${RUN_DIR:-/var/etc/naive-uot}"
+RULES_DIR="${RULES_DIR:-/etc/naive-uot/rules}"
+FUNCTIONS_SH="${FUNCTIONS_SH:-/lib/functions.sh}"
 mkdir -p "$RUN_DIR" "$RULES_DIR"
 
-. /lib/functions.sh
+. "$FUNCTIONS_SH"
 
 json_escape() {
 	printf '%s.' "$1" | LC_ALL=C awk '
@@ -209,6 +210,7 @@ resolve_host_ips() {
 		fi
 		[ -n "$ips" ] && printf '%s\n' "$ips"
 	fi
+	return 0
 }
 
 build_proxy_uri() {
@@ -370,13 +372,13 @@ if [ -n "$PRIMARY_SERVER" ]; then
 	if ! is_ipv4_literal "$PRIMARY_SERVER" && ! is_ipv6_literal "$PRIMARY_SERVER"; then
 		printf '%s\n' "$PRIMARY_SERVER" >> "${RUN_DIR}/server_domains.txt"
 	fi
-	resolve_host_ips "$PRIMARY_SERVER" "$PRIMARY_STATIC_IP" "$FIRST_CN_DNS" >> "${RUN_DIR}/server_ips.txt"
+	resolve_host_ips "$PRIMARY_SERVER" "$PRIMARY_STATIC_IP" "$FIRST_CN_DNS" >> "${RUN_DIR}/server_ips.txt" || true
 fi
 if [ "$USE_BACKUP" = "1" ] && [ -n "$BACKUP_SERVER" ]; then
 	if ! is_ipv4_literal "$BACKUP_SERVER" && ! is_ipv6_literal "$BACKUP_SERVER"; then
 		printf '%s\n' "$BACKUP_SERVER" >> "${RUN_DIR}/server_domains.txt"
 	fi
-	resolve_host_ips "$BACKUP_SERVER" "$BACKUP_STATIC_IP" "$FIRST_CN_DNS" >> "${RUN_DIR}/server_ips.txt"
+	resolve_host_ips "$BACKUP_SERVER" "$BACKUP_STATIC_IP" "$FIRST_CN_DNS" >> "${RUN_DIR}/server_ips.txt" || true
 fi
 sort -u "${RUN_DIR}/server_ips.txt" -o "${RUN_DIR}/server_ips.txt"
 sort -u "${RUN_DIR}/server_domains.txt" -o "${RUN_DIR}/server_domains.txt"
@@ -465,6 +467,7 @@ resolve_mac_ips() {
 		found="$(awk -v m="$mac_l" 'tolower($2) == m && $3 != "" { print $3; exit }' /tmp/dhcp.leases 2>/dev/null || true)"
 	fi
 	[ -n "$found" ] && printf '%s\n' "$found" | sort -u
+	return 0
 }
 
 # Build LAN ACL JSON array & helper IP files for nftables
@@ -493,6 +496,7 @@ append_lan_device_ip() {
 		[ "$LAN_FIRST" = "1" ] && LAN_FIRST=0 || LAN_ACL_JSON="${LAN_ACL_JSON}, "
 		LAN_ACL_JSON="${LAN_ACL_JSON}{\"ip\":\"$(json_escape "$bare_ip")\",\"mac\":\"$(json_escape "$mac_val")\",\"policy\":\"$(json_escape "$pol_val")\",\"remark\":\"$(json_escape "$rem_val")\"}"
 	fi
+	return 0
 }
 
 append_lan_device() {
@@ -511,11 +515,12 @@ append_lan_device() {
 	if [ -n "$dev_ip" ]; then
 		append_lan_device_ip "$dev_ip" "$dev_mac" "$dev_pol" "$dev_rem"
 	elif [ -n "$dev_mac" ]; then
-		mac_ips="$(resolve_mac_ips "$dev_mac")"
+		mac_ips="$(resolve_mac_ips "$dev_mac" || true)"
 		for mip in $mac_ips; do
 			append_lan_device_ip "$mip" "$dev_mac" "$dev_pol" "$dev_rem"
 		done
 	fi
+	return 0
 }
 config_foreach append_lan_device lan_device
 LAN_ACL_JSON="${LAN_ACL_JSON}]"
