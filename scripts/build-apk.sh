@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-VERSION="${VERSION:-1.2.2-1}"
+VERSION="${VERSION:-1.2.3-1}"
 APK_BIN="${APK_BIN:-$(command -v apk || echo /tmp/apk-tools-host/bin/apk)}"
 SKIP_BUILD="${SKIP_BUILD:-1}"
 
@@ -307,6 +307,7 @@ exit 0
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 /etc/init.d/naive-uot stop >/dev/null 2>&1 || true
 /etc/init.d/naive-uot disable >/dev/null 2>&1 || true
+rm -f /usr/share/nftables.d/chain-pre/forward/90-naive-uot.nft /usr/share/nftables.d/chain-pre/input/90-naive-uot.nft /usr/share/nftables.d/chain-pre/output/90-naive-uot.nft 2>/dev/null || true
 sed -i '/naive-uot\\/updater\\.sh/d' /etc/crontabs/root 2>/dev/null || true
 /etc/init.d/cron reload >/dev/null 2>&1 || true
 exit 0

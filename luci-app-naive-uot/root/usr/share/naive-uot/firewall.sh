@@ -5,15 +5,18 @@
 
 set -eu
 
-RUN_DIR="/var/etc/naive-uot"
-RULES_DIR="/etc/naive-uot/rules"
+RUN_DIR="${RUN_DIR:-/var/etc/naive-uot}"
+RULES_DIR="${RULES_DIR:-/etc/naive-uot/rules}"
 NFT_FILE="${RUN_DIR}/naive_uot.nft"
-LOCK_DIR="/var/lock/naive-uot-fw.lock"
+LOCK_DIR="${LOCK_DIR:-/var/lock/naive-uot-fw.lock}"
+FW4_NFT_PRE_DIR="${FW4_NFT_PRE_DIR:-/usr/share/nftables.d/chain-pre}"
+FW4_DROPIN_NAME="90-naive-uot.nft"
+FW4_COMMENT="naive-uot-tun"
 ROUTE_TABLE=100
 PROXY_FWMARK="0x100"
 
 acquire_lock() {
-	mkdir -p /var/lock 2>/dev/null || true
+	mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
 	tries=0
 	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
 		if [ -f "${LOCK_DIR}/pid" ]; then
@@ -50,7 +53,78 @@ san_uint() {
 	printf '%s' "$val"
 }
 
+fw4_tun_cleanup() {
+	rm -f \
+		"${FW4_NFT_PRE_DIR}/forward/${FW4_DROPIN_NAME}" \
+		"${FW4_NFT_PRE_DIR}/input/${FW4_DROPIN_NAME}" \
+		"${FW4_NFT_PRE_DIR}/output/${FW4_DROPIN_NAME}" 2>/dev/null || true
+
+	if command -v nft >/dev/null 2>&1; then
+		for _chain in forward input output; do
+			_handles="$(nft -a list chain inet fw4 "$_chain" 2>/dev/null | awk -v c="comment \"${FW4_COMMENT}\"" 'index($0, c) > 0 && /# handle [0-9]+/ { sub(/^.*# handle /, ""); print $1 }' || true)"
+			for _h in $_handles; do
+				case "$_h" in
+					''|*[!0-9]*) continue ;;
+				esac
+				nft delete rule inet fw4 "$_chain" handle "$_h" 2>/dev/null || true
+			done
+		done
+	fi
+}
+
+fw4_tun_setup() {
+	_tun="$1"
+	fw4_tun_cleanup
+
+	# Persist fw4 chain-pre includes so rules survive `fw4 reload` / `firewall restart`
+	# and execute BEFORE fw4's `ct state invalid drop`.
+	for _chain in forward input output; do
+		mkdir -p "${FW4_NFT_PRE_DIR}/${_chain}"
+	done
+
+	cat > "${FW4_NFT_PRE_DIR}/forward/${FW4_DROPIN_NAME}.tmp" <<EOF
+oifname "${_tun}" accept comment "${FW4_COMMENT}"
+iifname "${_tun}" accept comment "${FW4_COMMENT}"
+EOF
+	mv -f "${FW4_NFT_PRE_DIR}/forward/${FW4_DROPIN_NAME}.tmp" "${FW4_NFT_PRE_DIR}/forward/${FW4_DROPIN_NAME}"
+
+	cat > "${FW4_NFT_PRE_DIR}/input/${FW4_DROPIN_NAME}.tmp" <<EOF
+iifname "${_tun}" accept comment "${FW4_COMMENT}"
+EOF
+	mv -f "${FW4_NFT_PRE_DIR}/input/${FW4_DROPIN_NAME}.tmp" "${FW4_NFT_PRE_DIR}/input/${FW4_DROPIN_NAME}"
+
+	cat > "${FW4_NFT_PRE_DIR}/output/${FW4_DROPIN_NAME}.tmp" <<EOF
+oifname "${_tun}" accept comment "${FW4_COMMENT}"
+EOF
+	mv -f "${FW4_NFT_PRE_DIR}/output/${FW4_DROPIN_NAME}.tmp" "${FW4_NFT_PRE_DIR}/output/${FW4_DROPIN_NAME}"
+
+	# Inject live rules into table inet fw4 immediately (zero reload overhead)
+	_inject=""
+	if nft list chain inet fw4 forward >/dev/null 2>&1; then
+		_inject="${_inject}insert rule inet fw4 forward iifname \"${_tun}\" accept comment \"${FW4_COMMENT}\"
+insert rule inet fw4 forward oifname \"${_tun}\" accept comment \"${FW4_COMMENT}\"
+"
+	fi
+	if nft list chain inet fw4 input >/dev/null 2>&1; then
+		_inject="${_inject}insert rule inet fw4 input iifname \"${_tun}\" accept comment \"${FW4_COMMENT}\"
+"
+	fi
+	if nft list chain inet fw4 output >/dev/null 2>&1; then
+		_inject="${_inject}insert rule inet fw4 output oifname \"${_tun}\" accept comment \"${FW4_COMMENT}\"
+"
+	fi
+	if [ -n "$_inject" ]; then
+		if ! printf '%s' "$_inject" | nft -f -; then
+			logger -t naive-uot -p user.err "failed to inject ${FW4_COMMENT} rules into inet fw4"
+			fw4_tun_cleanup
+			return 1
+		fi
+	fi
+	return 0
+}
+
 fw_stop() {
+	fw4_tun_cleanup
 	nft delete table inet naive_uot 2>/dev/null || true
 	_del_n=0
 	while [ "$_del_n" -lt 16 ] && ip rule del fwmark "$PROXY_FWMARK" lookup "$ROUTE_TABLE" 2>/dev/null; do
@@ -611,6 +685,14 @@ EOF
 		logger -t naive-uot -p user.err "nftables failed to load ${NFT_FILE}; rolling back firewall rules"
 		fw_stop
 		return 1
+	fi
+
+	if [ "$PROXY_MODE" = "tun" ]; then
+		if ! fw4_tun_setup "$TUN_NAME"; then
+			logger -t naive-uot -p user.err "failed to apply fw4 TUN allow rules; rolling back firewall rules"
+			fw_stop
+			return 1
+		fi
 	fi
 }
 
