@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-VERSION="${VERSION:-1.1.1-1}"
+VERSION="${VERSION:-1.2.0-1}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -238,8 +238,21 @@ if router_pkgs_built == 0:
     print("ERROR: No naive-router binaries were found to package!", file=sys.stderr)
     sys.exit(1)
 
+all_checksums = []
+for fn in sorted(os.listdir(dist_dir)):
+    if not fn.endswith((".ipk", ".apk")):
+        continue
+    full = os.path.join(dist_dir, fn)
+    if not os.path.isfile(full):
+        continue
+    h = hashlib.sha256()
+    with open(full, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    all_checksums.append((fn, h.hexdigest()))
+
 with open(os.path.join(dist_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
-    for name, sha in checksums:
+    for name, sha in all_checksums:
         f.write(f"{sha}  {name}\n")
-print(f"Wrote {len(checksums)} packages to {dist_dir}/SHA256SUMS")
+print(f"Wrote {len(all_checksums)} package checksums ({len(checksums)} IPKs built) to {dist_dir}/SHA256SUMS")
 PYEOF

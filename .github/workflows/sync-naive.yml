@@ -1,4 +1,4 @@
-name: Sync Upstream klzgrad/naiveproxy & Build OpenWrt IPKs
+name: Sync Upstream klzgrad/naiveproxy & Build OpenWrt IPKs & APKs
 
 on:
   schedule:
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   sync-naive:
-    name: Sync klzgrad/naiveproxy & Package OpenWrt IPKs
+    name: Sync klzgrad/naiveproxy & Package OpenWrt IPKs & APKs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -64,11 +64,26 @@ jobs:
             echo "Will sync klzgrad/naiveproxy: ${CURRENT:-none} -> ${TARGET}"
           fi
 
-      - name: Download upstream naiveproxy tarballs & build OpenWrt IPKs
+      - name: Cache OpenWrt apk-tools v3
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/apk-tools-host
+          key: apk-tools-ad83904cb7ce27acf3e132846026e6d148f32727-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install OpenWrt apk-tools v3 & fakeroot
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fakeroot meson ninja-build pkg-config libssl-dev zlib1g-dev
+          APK_BIN=/tmp/apk-tools-host/bin/apk bash scripts/install-apk-tools.sh
+
+      - name: Download upstream naiveproxy tarballs & build OpenWrt IPKs & APKs
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ steps.check.outputs.target }}
+          APK_BIN: /tmp/apk-tools-host/bin/apk
         run: |
           set -euo pipefail
           TAG="$TARGET_TAG"
@@ -77,13 +92,37 @@ jobs:
 
           curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/klzgrad/naiveproxy/releases/tags/${TAG}" -o tmp-naive/release.json
 
-          python3 - "$TAG" "$CLEAN_VER" <<'PYEOF'
-          import gzip, hashlib, io, json, os, shutil, sys, tarfile, urllib.request
+          python3 - "$TAG" "$CLEAN_VER" "$APK_BIN" <<'PYEOF'
+          import gzip, hashlib, io, json, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, urllib.request
 
-          tag, clean_ver = sys.argv[1], sys.argv[2]
+          tag, clean_ver, apk_bin = sys.argv[1], sys.argv[2], sys.argv[3]
           with open("tmp-naive/release.json", "r", encoding="utf-8") as f:
               assets = json.load(f).get("assets", [])
           url_by_name = {a["name"]: a["browser_download_url"] for a in assets}
+
+          def to_apk_version(ver):
+              v = ver.strip()
+              if v.startswith("v"):
+                  v = v[1:]
+              m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)*)-([0-9]+)", v)
+              if m:
+                  return f"{m.group(1)}_p{m.group(2)}-r1"
+              if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", v):
+                  return f"{v}-r1"
+              m_lead = re.match(r"([0-9]+(?:\.[0-9]+)*)", v)
+              if m_lead:
+                  return f"{m_lead.group(1)}-r1"
+              raise ValueError(f"Unsupported naiveproxy version for apk: {ver!r}")
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          apk_ver = to_apk_version(clean_ver)
+          print(f"Packaging naiveproxy {tag} (ipk={clean_ver}-1, apk={apk_ver})")
 
           # (openwrt_ipk_arch, candidate_upstream_asset_suffixes_in_priority_order)
           targets = [
@@ -120,7 +159,87 @@ jobs:
                               tf.addfile(ti, io.BytesIO(data))
               return buf.getvalue()
 
-          checksums = []
+          def build_and_verify_apk(owrt_arch, naive_bytes, expected_sha):
+              out_name = f"naiveproxy_{apk_ver}_{owrt_arch}.apk"
+              out_path = os.path.join("dist-naive", out_name)
+              with tempfile.TemporaryDirectory() as work_dir:
+                  stage = os.path.join(work_dir, "stage")
+                  bin_dst = os.path.join(stage, "usr", "bin", "naive")
+                  list_dst = os.path.join(stage, "lib", "apk", "packages", "naiveproxy.list")
+                  os.makedirs(os.path.dirname(bin_dst), exist_ok=True)
+                  os.makedirs(os.path.dirname(list_dst), exist_ok=True)
+                  with open(bin_dst, "wb") as bf:
+                      bf.write(naive_bytes)
+                  os.chmod(bin_dst, 0o755)
+                  with open(list_dst, "wb") as lf:
+                      lf.write(b"/usr/bin/naive\n")
+                  os.chmod(list_dst, 0o644)
+                  for dirpath, dirnames, filenames in os.walk(stage, topdown=False):
+                      for fn in filenames:
+                          os.utime(os.path.join(dirpath, fn), (FIXED_MTIME, FIXED_MTIME), follow_symlinks=False)
+                      for dn in dirnames:
+                          os.utime(os.path.join(dirpath, dn), (FIXED_MTIME, FIXED_MTIME), follow_symlinks=False)
+                  os.utime(stage, (FIXED_MTIME, FIXED_MTIME))
+
+                  cmd = [
+                      apk_bin, "mkpkg",
+                      "--info", "name:naiveproxy",
+                      "--info", f"version:{apk_ver}",
+                      "--info", "tags:openwrt:section=net",
+                      "--info", f"description:Official klzgrad/naiveproxy ({tag}) Chromium network stack binary repackaged for OpenWrt ({owrt_arch}).",
+                      "--info", f"arch:{owrt_arch}",
+                      "--info", "license:BSD-3-Clause",
+                      "--info", "origin:naiveproxy",
+                      "--info", "url:https://github.com/klzgrad/naiveproxy",
+                      "--info", "maintainer:PixelCatICU <PixelCatICU@users.noreply.github.com>",
+                      "--info", "depends:libc",
+                      "--files", stage,
+                      "--output", out_path,
+                  ]
+                  inner = (
+                      f"chown -R 0:0 {shlex.quote(stage)} && "
+                      f"SOURCE_DATE_EPOCH={FIXED_MTIME} "
+                      + " ".join(shlex.quote(c) for c in cmd)
+                  )
+                  res = subprocess.run(["fakeroot", "sh", "-c", inner], capture_output=True, text=True)
+                  if res.returncode != 0:
+                      sys.stderr.write(res.stdout)
+                      sys.stderr.write(res.stderr)
+                      raise RuntimeError(f"apk mkpkg failed for {out_name}")
+
+                  dump = subprocess.run([apk_bin, "adbdump", out_path], capture_output=True, text=True)
+                  if dump.returncode != 0:
+                      sys.stderr.write(dump.stdout)
+                      sys.stderr.write(dump.stderr)
+                      raise RuntimeError(f"apk adbdump failed for {out_name}")
+                  text = dump.stdout
+                  for key, val in [("name", "naiveproxy"), ("version", apk_ver), ("arch", owrt_arch)]:
+                      if not re.search(rf"(?m)^\s*{re.escape(key)}:\s*['\"]?{re.escape(val)}['\"]?\s*$", text):
+                          raise RuntimeError(f"{out_name}: missing expected {key}: {val}")
+                  bad_users = [u for u in re.findall(r"\buser:\s*['\"]?([^'\",\s}]+)['\"]?", text) if u != "root"]
+                  bad_groups = [g for g in re.findall(r"\bgroup:\s*['\"]?([^'\",\s}]+)['\"]?", text) if g != "root"]
+                  if bad_users or bad_groups:
+                      raise RuntimeError(f"{out_name}: non-root owner users={bad_users} groups={bad_groups}")
+
+                  verify_dir = os.path.join(work_dir, "verify")
+                  os.makedirs(verify_dir, exist_ok=True)
+                  ext = subprocess.run(
+                      [apk_bin, "--allow-untrusted", "extract", "--no-chown", "--destination", verify_dir, out_path],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if ext.returncode != 0:
+                      sys.stderr.write(ext.stdout)
+                      sys.stderr.write(ext.stderr)
+                      raise RuntimeError(f"apk extract failed for {out_name}")
+                  ext_bin = os.path.join(verify_dir, "usr", "bin", "naive")
+                  if not os.path.isfile(ext_bin) or sha256_file(ext_bin) != expected_sha:
+                      raise RuntimeError(f"{out_name}: extracted naive binary SHA256 mismatch")
+
+              return out_name, sha256_file(out_path), os.path.getsize(out_path)
+
+          ipk_count = 0
+          apk_count = 0
           for owrt_arch, suffixes in targets:
               chosen_name = None
               for suf in suffixes:
@@ -156,6 +275,7 @@ jobs:
                   continue
 
               size_kb = len(naive_bytes) // 1024 + 1
+              naive_sha = hashlib.sha256(naive_bytes).hexdigest()
               ctrl = f"""Package: naiveproxy
           Version: {clean_ver}-1
           Depends: libc
@@ -178,23 +298,32 @@ jobs:
                   ("./data.tar.gz", data_tar, 0o644),
                   ("./control.tar.gz", ctrl_tar, 0o644),
               ])
-              out_name = f"naiveproxy_{clean_ver}-1_{owrt_arch}.ipk"
-              out_path = os.path.join("dist-naive", out_name)
-              with open(out_path, "wb") as f:
+              ipk_name = f"naiveproxy_{clean_ver}-1_{owrt_arch}.ipk"
+              ipk_path = os.path.join("dist-naive", ipk_name)
+              with open(ipk_path, "wb") as f:
                   f.write(ipk_bytes)
-              sha = hashlib.sha256(ipk_bytes).hexdigest()
-              checksums.append((out_name, sha))
-              print(f"Built {out_name} ({len(ipk_bytes)//1024} KiB)")
+              ipk_count += 1
+              print(f"Built {ipk_name} ({len(ipk_bytes)//1024} KiB)")
 
-          if not checksums:
-              print("ERROR: Zero naiveproxy IPKs built!", file=sys.stderr)
+              apk_name, _, apk_size = build_and_verify_apk(owrt_arch, naive_bytes, naive_sha)
+              apk_count += 1
+              print(f"Built & verified {apk_name} ({apk_size//1024} KiB)")
+
+          if ipk_count == 0 or ipk_count != apk_count:
+              print(f"ERROR: Unexpected package counts: ipk={ipk_count}, apk={apk_count}", file=sys.stderr)
               sys.exit(1)
 
+          all_checksums = []
+          for fn in sorted(os.listdir("dist-naive")):
+              if fn.endswith((".ipk", ".apk")):
+                  all_checksums.append((fn, sha256_file(os.path.join("dist-naive", fn))))
+
           with open("dist-naive/SHA256SUMS", "w", encoding="utf-8") as f:
-              for name, sha in checksums:
+              for name, sha in all_checksums:
                   f.write(f"{sha}  {name}\n")
-          print(f"Total naiveproxy IPKs built: {len(checksums)}")
+          print(f"Total naiveproxy packages built: {ipk_count} IPKs + {apk_count} APKs")
           PYEOF
+          (cd dist-naive && sha256sum -c SHA256SUMS)
           ls -lh dist-naive/
 
       - name: Update NAIVE_VERSION on main
@@ -220,23 +349,23 @@ jobs:
         run: |
           set -euo pipefail
           TAG="$TARGET_TAG"
-          NOTES="Synced official [klzgrad/naiveproxy ${TAG}](https://github.com/klzgrad/naiveproxy/releases/tag/${TAG}) OpenWrt binaries packaged as ready-to-install \`.ipk\` files for \`luci-app-naive-uot\`."
+          NOTES="Synced official [klzgrad/naiveproxy ${TAG}](https://github.com/klzgrad/naiveproxy/releases/tag/${TAG}) OpenWrt binaries packaged as ready-to-install \`.ipk\` (opkg) and \`.apk\` (OpenWrt 25.12+ apk-tools v3) files for \`luci-app-naive-uot\`."
 
           if gh release view "naive-${TAG}" >/dev/null 2>&1; then
             gh release upload "naive-${TAG}" dist-naive/* --clobber
           else
             gh release create "naive-${TAG}" dist-naive/* \
               --latest=false \
-              --title "NaiveProxy Core ${TAG} (OpenWrt IPKs)" \
+              --title "NaiveProxy Core ${TAG} (OpenWrt IPKs & APKs)" \
               --notes "$NOTES"
           fi
 
           if gh release view "naive-latest" >/dev/null 2>&1; then
-            gh release edit "naive-latest" --latest=false --title "NaiveProxy Core Latest (${TAG})" --notes "$NOTES"
+            gh release edit "naive-latest" --latest=false --title "NaiveProxy Core Latest (${TAG} · IPK & APK)" --notes "$NOTES"
             gh release upload "naive-latest" dist-naive/* --clobber
           else
             gh release create "naive-latest" dist-naive/* \
               --latest=false \
-              --title "NaiveProxy Core Latest (${TAG})" \
+              --title "NaiveProxy Core Latest (${TAG} · IPK & APK)" \
               --notes "$NOTES"
           fi

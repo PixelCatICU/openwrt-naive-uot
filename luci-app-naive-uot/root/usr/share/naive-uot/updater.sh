@@ -10,7 +10,7 @@ RULES_DIR="/etc/naive-uot/rules"
 META_DIR="/etc/naive-uot/rules/.meta"
 LOG_FILE="/tmp/naive-uot-update.log"
 TMP_DIR="/tmp/naive-uot-upd"
-PKG_VERSION="1.1.1"
+PKG_VERSION="1.2.0"
 
 mkdir -p "$RULES_DIR" "$META_DIR" "$TMP_DIR"
 
@@ -190,6 +190,13 @@ verify_sha256_if_available() {
 detect_openwrt_arch() {
 	if [ -f /etc/openwrt_release ]; then
 		arch="$(sed -n "s/^DISTRIB_ARCH=['\"]*\([^'\"]*\)['\"]*/\1/p" /etc/openwrt_release | head -n 1)"
+		if [ -n "$arch" ]; then
+			printf '%s' "$arch"
+			return 0
+		fi
+	fi
+	if command -v apk >/dev/null 2>&1; then
+		arch="$(apk --print-arch 2>/dev/null | head -n 1 || true)"
 		if [ -n "$arch" ]; then
 			printf '%s' "$arch"
 			return 0
@@ -437,6 +444,101 @@ install_and_verify_naive_bin() {
 	return 0
 }
 
+try_synced_naive_fallback() {
+	arch="$1"
+	arch_base="$2"
+	naive_bin="$3"
+	repo="$(get_github_repo)"
+	sync_json="${TMP_DIR}/naive_sync_release.json"
+
+	if ! download_file "https://api.github.com/repos/${repo}/releases/tags/naive-latest" "$sync_json" 2>/dev/null; then
+		rm -f "$sync_json"
+		return 1
+	fi
+
+	# Prefer .ipk (extractable with BusyBox tar -xzf, zero xz/opkg dependencies)
+	ipk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch}\.ipk$" | head -n 1 || true)"
+	if [ -z "$ipk_url" ]; then
+		ipk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch_base}.*\.ipk$" | head -n 1 || true)"
+	fi
+	if [ -n "$ipk_url" ]; then
+		ipk_name="$(basename "$ipk_url")"
+		log "Using synced naiveproxy IPK fallback: ${ipk_name}"
+		ipk_file="${TMP_DIR}/naiveproxy.ipk"
+		extract_dir="${TMP_DIR}/naive_extract"
+		rm -rf "$ipk_file" "$extract_dir"
+		mkdir -p "$extract_dir"
+		if ! download_file "$ipk_url" "$ipk_file"; then
+			log "ERROR: download failed for synced fallback ${ipk_name}"
+			rm -rf "$ipk_file" "$extract_dir" "$sync_json"
+			return 1
+		fi
+		if ! verify_sha256_if_available "$sync_json" "$ipk_file" "$ipk_name"; then
+			rm -rf "$ipk_file" "$extract_dir" "$sync_json"
+			return 1
+		fi
+		if ! tar -xzf "$ipk_file" -C "$extract_dir" ./data.tar.gz 2>/dev/null && ! tar -xzf "$ipk_file" -C "$extract_dir" data.tar.gz 2>/dev/null; then
+			log "ERROR: failed to extract data.tar.gz from ${ipk_name}"
+			rm -rf "$ipk_file" "$extract_dir" "$sync_json"
+			return 1
+		fi
+		if ! tar -xzf "${extract_dir}/data.tar.gz" -C "$extract_dir" 2>/dev/null; then
+			log "ERROR: failed to unpack payload from ${ipk_name}"
+			rm -rf "$ipk_file" "$extract_dir" "$sync_json"
+			return 1
+		fi
+		new_bin="$(find "$extract_dir" -type f -name naive | head -n 1 || true)"
+		if [ -n "$new_bin" ]; then
+			rc=0
+			install_and_verify_naive_bin "$new_bin" "$naive_bin" "naive-latest IPK" || rc=$?
+			rm -rf "$ipk_file" "$extract_dir" "$sync_json"
+			return "$rc"
+		fi
+		rm -rf "$ipk_file" "$extract_dir"
+	fi
+
+	# Secondary fallback: synced OpenWrt .apk when apk CLI is installed
+	if command -v apk >/dev/null 2>&1; then
+		apk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch}\.apk$" | head -n 1 || true)"
+		if [ -z "$apk_url" ]; then
+			apk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch_base}.*\.apk$" | head -n 1 || true)"
+		fi
+		if [ -n "$apk_url" ]; then
+			apk_name="$(basename "$apk_url")"
+			log "Using synced naiveproxy APK fallback: ${apk_name}"
+			apk_file="${TMP_DIR}/naiveproxy.apk"
+			extract_dir="${TMP_DIR}/naive_extract"
+			rm -rf "$apk_file" "$extract_dir"
+			mkdir -p "$extract_dir"
+			if ! download_file "$apk_url" "$apk_file"; then
+				log "ERROR: download failed for synced fallback ${apk_name}"
+				rm -rf "$apk_file" "$extract_dir" "$sync_json"
+				return 1
+			fi
+			if ! verify_sha256_if_available "$sync_json" "$apk_file" "$apk_name"; then
+				rm -rf "$apk_file" "$extract_dir" "$sync_json"
+				return 1
+			fi
+			if ! apk --allow-untrusted extract --no-chown --destination "$extract_dir" "$apk_file" 2>/dev/null; then
+				log "ERROR: failed to extract payload from ${apk_name}"
+				rm -rf "$apk_file" "$extract_dir" "$sync_json"
+				return 1
+			fi
+			new_bin="$(find "$extract_dir" -type f -name naive | head -n 1 || true)"
+			if [ -n "$new_bin" ]; then
+				rc=0
+				install_and_verify_naive_bin "$new_bin" "$naive_bin" "naive-latest APK" || rc=$?
+				rm -rf "$apk_file" "$extract_dir" "$sync_json"
+				return "$rc"
+			fi
+			rm -rf "$apk_file" "$extract_dir"
+		fi
+	fi
+
+	rm -f "$sync_json"
+	return 1
+}
+
 update_naive_core() {
 	target_tag="${1:-}"
 	if [ -n "$target_tag" ]; then
@@ -495,50 +597,9 @@ update_naive_core() {
 	done
 
 	if [ -z "$asset_url" ]; then
-		# Fallback: check synced `naive-latest` release (.ipk, no xz needed!)
-		repo="$(get_github_repo)"
-		sync_json="${TMP_DIR}/naive_sync_release.json"
-		if download_file "https://api.github.com/repos/${repo}/releases/tags/naive-latest" "$sync_json" 2>/dev/null; then
-			ipk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch}\.ipk$" | head -n 1 || true)"
-			if [ -z "$ipk_url" ]; then
-				ipk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch_base}.*\.ipk$" | head -n 1 || true)"
-			fi
-			if [ -n "$ipk_url" ]; then
-				ipk_name="$(basename "$ipk_url")"
-				log "Using synced naiveproxy IPK fallback: ${ipk_name}"
-				ipk_file="${TMP_DIR}/naiveproxy.ipk"
-				extract_dir="${TMP_DIR}/naive_extract"
-				rm -rf "$ipk_file" "$extract_dir"
-				mkdir -p "$extract_dir"
-				if ! download_file "$ipk_url" "$ipk_file"; then
-					log "ERROR: download failed for synced fallback ${ipk_name}"
-					rm -rf "$ipk_file" "$extract_dir" "$sync_json" "$rel_json"
-					return 1
-				fi
-				if ! verify_sha256_if_available "$sync_json" "$ipk_file" "$ipk_name"; then
-					rm -rf "$ipk_file" "$extract_dir" "$sync_json" "$rel_json"
-					return 1
-				fi
-				if ! tar -xzf "$ipk_file" -C "$extract_dir" ./data.tar.gz 2>/dev/null && ! tar -xzf "$ipk_file" -C "$extract_dir" data.tar.gz 2>/dev/null; then
-					log "ERROR: failed to extract data.tar.gz from ${ipk_name}"
-					rm -rf "$ipk_file" "$extract_dir" "$sync_json" "$rel_json"
-					return 1
-				fi
-				if ! tar -xzf "${extract_dir}/data.tar.gz" -C "$extract_dir" 2>/dev/null; then
-					log "ERROR: failed to unpack payload from ${ipk_name}"
-					rm -rf "$ipk_file" "$extract_dir" "$sync_json" "$rel_json"
-					return 1
-				fi
-				new_bin="$(find "$extract_dir" -type f -name naive | head -n 1 || true)"
-				if [ -n "$new_bin" ]; then
-					rc=0
-					install_and_verify_naive_bin "$new_bin" "$naive_bin" "naive-latest IPK" || rc=$?
-					rm -rf "$ipk_file" "$extract_dir" "$sync_json" "$rel_json"
-					return "$rc"
-				fi
-				rm -rf "$ipk_file" "$extract_dir"
-			fi
-			rm -f "$sync_json"
+		if try_synced_naive_fallback "$arch" "$arch_base" "$naive_bin"; then
+			rm -f "$rel_json"
+			return 0
 		fi
 		rm -f "$rel_json"
 		log "ERROR: no matching klzgrad/naiveproxy OpenWrt release asset found for arch '${arch}'"
@@ -564,8 +625,14 @@ update_naive_core() {
 	fi
 
 	if ! extract_tar_xz "$tarball" "$extract_dir"; then
+		log "WARN: failed to extract .tar.xz (no xz support); trying synced naive-latest fallback..."
+		rm -rf "$tarball" "$extract_dir"
+		if try_synced_naive_fallback "$arch" "$arch_base" "$naive_bin"; then
+			rm -f "$rel_json"
+			return 0
+		fi
+		rm -f "$rel_json"
 		log "ERROR: failed to extract .tar.xz (install xz or tar with xz support)"
-		rm -rf "$tarball" "$extract_dir" "$rel_json"
 		return 1
 	fi
 
@@ -603,7 +670,7 @@ update_pkg_self() {
 		arch_base="$(printf '%s' "$arch" | sed 's/_.*//')"
 		router_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$rel_json" | cut -d'"' -f4 | grep -E "naive-router_.*_${arch_base}.*\.${pkg_ext}$" | head -n 1 || true)"
 	fi
-	luci_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$rel_json" | cut -d'"' -f4 | grep -E "luci-app-naive-uot_.*_all\.${pkg_ext}$" | head -n 1 || true)"
+	luci_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$rel_json" | cut -d'"' -f4 | grep -E "luci-app-naive-uot_.*_(all|noarch)\.${pkg_ext}$" | head -n 1 || true)"
 
 	if [ -z "$router_url" ] && [ -z "$luci_url" ]; then
 		rm -f "$rel_json"
@@ -611,37 +678,60 @@ update_pkg_self() {
 		return 1
 	fi
 
-	for pkg_url in "$router_url" "$luci_url"; do
-		[ -n "$pkg_url" ] || continue
-		pkg_name="$(basename "$pkg_url")"
-		f="${TMP_DIR}/${pkg_name}"
+	router_file=""
+	luci_file=""
+	if [ -n "$router_url" ]; then
+		pkg_name="$(basename "$router_url")"
+		router_file="${TMP_DIR}/${pkg_name}"
 		log "Downloading ${pkg_name}..."
-		if ! download_file "$pkg_url" "$f"; then
+		if ! download_file "$router_url" "$router_file"; then
 			log "ERROR: failed to download ${pkg_name}"
-			rm -f "$f" "$rel_json"
+			rm -f "$router_file" "$rel_json"
 			return 1
 		fi
-		if ! verify_sha256_if_available "$rel_json" "$f" "$pkg_name"; then
-			rm -f "$f" "$rel_json"
+		if ! verify_sha256_if_available "$rel_json" "$router_file" "$pkg_name"; then
+			rm -f "$router_file" "$rel_json"
 			return 1
 		fi
-		if [ "$pkg_ext" = "apk" ]; then
-			if ! apk add --allow-untrusted "$f"; then
-				log "ERROR: apk failed to install ${pkg_name}"
-				rm -f "$f" "$rel_json"
-				return 1
-			fi
-		else
+	fi
+
+	if [ -n "$luci_url" ]; then
+		pkg_name="$(basename "$luci_url")"
+		luci_file="${TMP_DIR}/${pkg_name}"
+		log "Downloading ${pkg_name}..."
+		if ! download_file "$luci_url" "$luci_file"; then
+			log "ERROR: failed to download ${pkg_name}"
+			rm -f "$router_file" "$luci_file" "$rel_json"
+			return 1
+		fi
+		if ! verify_sha256_if_available "$rel_json" "$luci_file" "$pkg_name"; then
+			rm -f "$router_file" "$luci_file" "$rel_json"
+			return 1
+		fi
+	fi
+
+	if [ "$pkg_ext" = "apk" ]; then
+		set --
+		[ -n "$router_file" ] && set -- "$@" "$router_file"
+		[ -n "$luci_file" ] && set -- "$@" "$luci_file"
+		if ! apk add --allow-untrusted "$@"; then
+			log "ERROR: apk failed to install update packages"
+			rm -f "$router_file" "$luci_file" "$rel_json"
+			return 1
+		fi
+	else
+		for f in "$router_file" "$luci_file"; do
+			[ -n "$f" ] || continue
+			pkg_name="$(basename "$f")"
 			if ! opkg install --force-reinstall "$f"; then
 				log "ERROR: opkg failed to install ${pkg_name}"
-				rm -f "$f" "$rel_json"
+				rm -f "$router_file" "$luci_file" "$rel_json"
 				return 1
 			fi
-		fi
-		rm -f "$f"
-	done
+		done
+	fi
 
-	rm -f "$rel_json"
+	rm -f "$router_file" "$luci_file" "$rel_json"
 	if [ "$(uci -q get naive-uot.main.enabled || echo 0)" = "1" ]; then
 		/etc/init.d/naive-uot restart >/dev/null 2>&1 || true
 	fi
