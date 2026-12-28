@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 1.2.0)'
+        description: 'Release version (e.g. 1.2.1)'
         required: false
-        default: '1.2.0'
+        default: '1.2.1'
 
 permissions:
   contents: write
@@ -44,7 +44,7 @@ jobs:
             luci-app-naive-uot/root/etc/init.d/naive-uot \
             luci-app-naive-uot/root/etc/hotplug.d/iface/95-naive-uot \
             luci-app-naive-uot/root/usr/share/naive-uot/*.sh \
-            luci-app-naive-uot/root/usr/libexec/rpcd/naive-uot
+            luci-app-naive-uot/root/usr/libexec/rpcd/luci.naive-uot
           do
             sh -n "$f"
           done

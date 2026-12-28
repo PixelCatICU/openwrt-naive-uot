@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-VERSION="${VERSION:-1.2.0-1}"
+VERSION="${VERSION:-1.2.1-1}"
 APK_BIN="${APK_BIN:-$(command -v apk || echo /tmp/apk-tools-host/bin/apk)}"
 SKIP_BUILD="${SKIP_BUILD:-1}"
 
@@ -42,7 +42,7 @@ for f in \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/share/naive-uot/gen_config.sh" \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/share/naive-uot/firewall.sh" \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/share/naive-uot/updater.sh" \
-	"${ROOT_DIR}/luci-app-naive-uot/root/usr/libexec/rpcd/naive-uot"
+	"${ROOT_DIR}/luci-app-naive-uot/root/usr/libexec/rpcd/luci.naive-uot"
 do
 	[ -f "$f" ] && chmod 755 "$f"
 done
@@ -292,6 +292,11 @@ with tempfile.TemporaryDirectory() as work_dir:
     )
 
     script_dir = os.path.join(work_dir, "luci-scripts")
+    luci_preinst = b"""#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -L /usr/libexec/rpcd/luci.naive-uot ] && rm -f /usr/libexec/rpcd/luci.naive-uot
+exit 0
+"""
     luci_postinst = b"""#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null || true
@@ -306,9 +311,13 @@ sed -i '/naive-uot\\/updater\\.sh/d' /etc/crontabs/root 2>/dev/null || true
 /etc/init.d/cron reload >/dev/null 2>&1 || true
 exit 0
 """
+    pre_install_path = os.path.join(script_dir, "pre-install")
+    pre_upgrade_path = os.path.join(script_dir, "pre-upgrade")
     post_install_path = os.path.join(script_dir, "post-install")
     post_upgrade_path = os.path.join(script_dir, "post-upgrade")
     pre_deinstall_path = os.path.join(script_dir, "pre-deinstall")
+    write_file(pre_install_path, luci_preinst, 0o755)
+    write_file(pre_upgrade_path, luci_preinst, 0o755)
     write_file(post_install_path, luci_postinst, 0o755)
     write_file(post_upgrade_path, luci_postinst, 0o755)
     write_file(pre_deinstall_path, luci_prerm, 0o755)
@@ -331,6 +340,8 @@ exit 0
             f"depends:{luci_depends}",
         ],
         {
+            "pre-install": pre_install_path,
+            "pre-upgrade": pre_upgrade_path,
             "post-install": post_install_path,
             "post-upgrade": post_upgrade_path,
             "pre-deinstall": pre_deinstall_path,
@@ -342,12 +353,15 @@ exit 0
         expected_ver=apk_ver,
         expected_arch="noarch",
         expected_depends=luci_depends,
-        expected_scripts=["post-install", "post-upgrade", "pre-deinstall"],
+        expected_scripts=["pre-install", "pre-upgrade", "post-install", "post-upgrade", "pre-deinstall"],
         expected_files={
             "etc/init.d/naive-uot": sha256_file(os.path.join(luci_stage, "etc/init.d/naive-uot")),
             "etc/config/naive-uot": sha256_file(os.path.join(luci_stage, "etc/config/naive-uot")),
             "lib/apk/packages/luci-app-naive-uot.conffiles": sha256_file(
                 os.path.join(luci_pkg_meta, "luci-app-naive-uot.conffiles")
+            ),
+            "usr/libexec/rpcd/luci.naive-uot": sha256_file(
+                os.path.join(luci_stage, "usr/libexec/rpcd/luci.naive-uot")
             ),
             "usr/share/naive-uot/updater.sh": sha256_file(
                 os.path.join(luci_stage, "usr/share/naive-uot/updater.sh")

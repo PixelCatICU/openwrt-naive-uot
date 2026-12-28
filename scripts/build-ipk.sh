@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-VERSION="${VERSION:-1.2.0-1}"
+VERSION="${VERSION:-1.2.1-1}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -23,7 +23,7 @@ for f in \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/share/naive-uot/gen_config.sh" \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/share/naive-uot/firewall.sh" \
 	"${ROOT_DIR}/luci-app-naive-uot/root/usr/share/naive-uot/updater.sh" \
-	"${ROOT_DIR}/luci-app-naive-uot/root/usr/libexec/rpcd/naive-uot"
+	"${ROOT_DIR}/luci-app-naive-uot/root/usr/libexec/rpcd/luci.naive-uot"
 do
 	[ -f "$f" ] && chmod 755 "$f"
 done
@@ -166,6 +166,12 @@ luci_conffiles = b"""/etc/config/naive-uot
 /etc/naive-uot/rules/custom_block.txt
 """
 
+luci_preinst = b"""#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -L /usr/libexec/rpcd/luci.naive-uot ] && rm -f /usr/libexec/rpcd/luci.naive-uot
+exit 0
+"""
+
 luci_postinst = b"""#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null || true
@@ -187,6 +193,7 @@ name, sha = write_ipk(
     [
         ("./control", luci_control, 0o644),
         ("./conffiles", luci_conffiles, 0o644),
+        ("./preinst", luci_preinst, 0o755),
         ("./postinst", luci_postinst, 0o755),
         ("./prerm", luci_prerm, 0o755),
     ],

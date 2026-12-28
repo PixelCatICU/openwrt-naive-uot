@@ -32,14 +32,29 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 TARBALL="${WORK_DIR}/apk-tools.tar.gz"
 URL="https://gitlab.alpinelinux.org/alpine/apk-tools/-/archive/${APK_TOOLS_REV}/apk-tools-${APK_TOOLS_REV}.tar.gz"
+SRC_DIR="${WORK_DIR}/apk-tools-${APK_TOOLS_REV}"
 
 echo "==> Downloading apk-tools v3 (${APK_TOOLS_REV})..."
-curl -fsSL --retry 3 -o "$TARBALL" "$URL"
-tar -xzf "$TARBALL" -C "$WORK_DIR"
+if curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$TARBALL" "$URL"; then
+	tar -xzf "$TARBALL" -C "$WORK_DIR"
+else
+	echo "WARN: tarball download failed; falling back to shallow git fetch..." >&2
+	if ! command -v git >/dev/null 2>&1; then
+		echo "ERROR: git not found for fallback download" >&2
+		exit 1
+	fi
+	mkdir -p "$SRC_DIR"
+	(
+		cd "$SRC_DIR"
+		git init -q
+		git remote add origin "https://gitlab.alpinelinux.org/alpine/apk-tools.git"
+		git fetch --depth 1 origin "$APK_TOOLS_REV"
+		git checkout -q FETCH_HEAD
+	)
+fi
 
-SRC_DIR="${WORK_DIR}/apk-tools-${APK_TOOLS_REV}"
-if [ ! -d "$SRC_DIR" ]; then
-	echo "ERROR: extracted apk-tools source directory not found: ${SRC_DIR}" >&2
+if [ ! -d "$SRC_DIR" ] || [ ! -f "${SRC_DIR}/meson.build" ]; then
+	echo "ERROR: apk-tools source directory incomplete: ${SRC_DIR}" >&2
 	exit 1
 fi
 
