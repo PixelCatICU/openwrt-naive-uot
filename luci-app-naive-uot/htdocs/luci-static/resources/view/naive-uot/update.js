@@ -31,16 +31,21 @@ return view.extend({
 		}, st.router_version || _('未安装'));
 		var vPkgBadge = E('span', {
 			'class': 'sr-badge sr-badge-neutral'
-		}, _('v1.2.3 · 点击“检查最新版本”获取远端版本'));
+		}, _('v1.2.4 · 点击“检查最新版本”获取远端版本'));
 
 		var logPre = E('pre', {
 			'class': 'sr-log-box'
 		}, initLog || _('暂无更新日志'));
 
 		var lastLogText = initLog;
+		var everConnected = false;
 		var fetchUpdateLog = function() {
-			if (!logPre.isConnected) {
+			if (logPre.isConnected) {
+				everConnected = true;
+			} else if (everConnected) {
 				poll.remove(fetchUpdateLog);
+				return;
+			} else {
 				return;
 			}
 			return naiveRpc.logs('update').then(function(res) {
@@ -147,7 +152,7 @@ return view.extend({
 								vNaiveBadge.textContent = (v.naive_local || '-') + '  →  ' + _('最新: ') + (v.naive_latest || 'unknown');
 								vRouterBadge.textContent = v.router_local || '-';
 								vPkgBadge.className = 'sr-badge sr-badge-blue';
-								vPkgBadge.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.2.3') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
+								vPkgBadge.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.2.4') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
 							}).catch(function(err) {
 								ui.addNotification(null, E('p', _('版本检查失败：') + naiveRpc.errorMessage(err)), 'error');
 							});

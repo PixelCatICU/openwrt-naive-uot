@@ -107,6 +107,7 @@ return view.extend({
 						return;
 					}
 					ui.addNotification(null, E('p', target ? _('总开关已开启，正在启动透明代理服务...') : _('总开关已关闭，防火墙与 DNS 已恢复原生直连。')), 'info');
+					if (target === 1) scheduleStatusRefresh(1800);
 					return naiveRpc.status().then(function(newSt) {
 						currentState = newSt || {};
 					});
@@ -142,6 +143,22 @@ return view.extend({
 		var statGridHost = E('div', { 'class': 'sr-stat-grid' });
 		var versionStripHost = E('div', { 'class': 'sr-card' });
 		var rootEl;
+		var refreshTimer = null;
+
+		var scheduleStatusRefresh = function(delayMs) {
+			if (refreshTimer) {
+				window.clearTimeout(refreshTimer);
+			}
+			refreshTimer = window.setTimeout(function() {
+				refreshTimer = null;
+				if (!rootEl || !rootEl.isConnected) return;
+				naiveRpc.status().then(function(newSt) {
+					if (!rootEl || !rootEl.isConnected) return;
+					currentState = newSt || {};
+					refreshAll(false);
+				}).catch(function() {});
+			}, delayMs);
+		};
 
 		var renderHero = function() {
 			var st = currentState || {};
@@ -227,6 +244,7 @@ return view.extend({
 								return;
 							}
 							ui.addNotification(null, E('p', _('分流模式已切换为：') + (naiveRpc.modeLabels[key] || key)), 'info');
+							scheduleStatusRefresh(1800);
 							return naiveRpc.status().then(function(newSt) {
 								currentState = newSt || {};
 								refreshAll(true);
@@ -698,6 +716,7 @@ return view.extend({
 									return;
 								}
 								ui.addNotification(null, E('p', _('正在重启服务...')), 'info');
+								scheduleStatusRefresh(1800);
 							}).catch(function(err) {
 								ui.addNotification(null, E('p', _('重启服务失败：') + naiveRpc.errorMessage(err)), 'error');
 							});
@@ -734,9 +753,14 @@ return view.extend({
 
 		refreshAll(true);
 
+		var everConnected = false;
 		var pollFn = function() {
-			if (!rootEl.isConnected) {
+			if (rootEl.isConnected) {
+				everConnected = true;
+			} else if (everConnected) {
 				poll.remove(pollFn);
+				return;
+			} else {
 				return;
 			}
 			return naiveRpc.status().then(function(newSt) {

@@ -31,9 +31,14 @@ return view.extend({
 			});
 		};
 
+		var everConnected = false;
 		var fetchLog = function(forceScroll) {
-			if (!pre.isConnected) {
+			if (pre.isConnected) {
+				everConnected = true;
+			} else if (everConnected) {
 				poll.remove(pollFn);
+				return;
+			} else {
 				return;
 			}
 			var reqSrc = currentSrc;

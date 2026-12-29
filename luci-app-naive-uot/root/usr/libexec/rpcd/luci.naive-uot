@@ -470,7 +470,7 @@ EOF
 					exit 0
 				fi
 				parsed="$(printf '%s' "$text" | naive-router parse-uri 2>/dev/null || echo '[]')"
-				if ! json_load "$parsed" 2>/dev/null; then
+				if ! json_load "{\"items\":${parsed}}" 2>/dev/null || ! json_select items 2>/dev/null; then
 					echo '{"ok":false,"imported":0,"error":"failed to parse nodes"}'
 					exit 0
 				fi
