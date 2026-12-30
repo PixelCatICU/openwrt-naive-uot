@@ -10,13 +10,28 @@ DNSMASQ_BAK="/etc/naive-uot/.dnsmasq.bak"
 POSTSTART_PID="/var/run/naive-uot-poststart.pid"
 POSTSTART_GEN="/var/run/naive-uot-poststart.gen"
 
+is_safe_abs_path() {
+	case "$1" in
+		/*) ;;
+		*) return 1 ;;
+	esac
+	case "$1" in
+		*/|*..*|*[!A-Za-z0-9._/-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
 cancel_poststart() {
 	rm -f "$POSTSTART_GEN"
 	if [ -f "$POSTSTART_PID" ]; then
 		old_pid="$(cat "$POSTSTART_PID" 2>/dev/null || true)"
 		case "$old_pid" in
 			''|*[!0-9]*) ;;
-			*) kill "$old_pid" 2>/dev/null || true ;;
+			*)
+				if [ ! -r "/proc/${old_pid}/cmdline" ] || tr '\0' ' ' < "/proc/${old_pid}/cmdline" 2>/dev/null | grep -q 'naive-uot'; then
+					kill "$old_pid" 2>/dev/null || true
+				fi
+				;;
 		esac
 		rm -f "$POSTSTART_PID"
 	fi
@@ -166,26 +181,32 @@ start_service() {
 		return 0
 	fi
 
-	naive_bin="$(uci -q get naive-uot.main.naive_bin || echo /usr/bin/naive)"
-	case "$naive_bin" in
-		/*) ;;
-		*)
-			logger -t naive-uot -p user.err "invalid naive_bin path: $naive_bin"
-			return 1
-			;;
-	esac
+	naive_bin="$(uci -q get naive-uot.main.naive_bin || true)"
+	[ -n "$naive_bin" ] || naive_bin="/usr/bin/naive"
+	if ! is_safe_abs_path "$naive_bin"; then
+		logger -t naive-uot -p user.err "invalid naive_bin path: $naive_bin"
+		"${SHARE_DIR}/firewall.sh" stop
+		restore_dnsmasq
+		return 1
+	fi
 	if [ ! -f "$naive_bin" ] || [ ! -x "$naive_bin" ]; then
 		logger -t naive-uot -p user.err "naive binary not found at $naive_bin; please download it via LuCI Auto-Update."
+		"${SHARE_DIR}/firewall.sh" stop
+		restore_dnsmasq
 		return 1
 	fi
 	if ! command -v naive-router >/dev/null 2>&1; then
 		logger -t naive-uot -p user.err "naive-router binary not found."
+		"${SHARE_DIR}/firewall.sh" stop
+		restore_dnsmasq
 		return 1
 	fi
 
 	# Generate configs from UCI
 	if ! gen_err="$("${SHARE_DIR}/gen_config.sh" 2>&1)"; then
 		logger -t naive-uot -p user.err "failed to generate config from UCI: ${gen_err}"
+		"${SHARE_DIR}/firewall.sh" stop
+		restore_dnsmasq
 		return 1
 	fi
 
@@ -210,12 +231,23 @@ start_service() {
 
 	# 3. Apply firewall4/nftables & dnsmasq once procd spawns naive-router
 	proxy_mode="$(uci -q get naive-uot.main.proxy_mode || echo tun)"
+	case "$proxy_mode" in
+		tun|tproxy) ;;
+		*) proxy_mode="tun" ;;
+	esac
 	tun_name="$(uci -q get naive-uot.main.tun_name || echo naive0)"
+	case "$tun_name" in
+		''|*[!A-Za-z0-9._-]*) tun_name="naive0" ;;
+	esac
+	[ "${#tun_name}" -lt 16 ] || tun_name="naive0"
 	poststart_seq=$(( ${poststart_seq:-0} + 1 ))
 	gen="$$-${poststart_seq}-$(date +%s 2>/dev/null || echo 0)"
 	printf '%s\n' "$gen" > "$POSTSTART_GEN"
 	(
 		trap 'cur_gen="$(cat "$POSTSTART_GEN" 2>/dev/null || true)"; [ "$cur_gen" = "$gen" ] && rm -f "$POSTSTART_PID" "$POSTSTART_GEN"' EXIT
+
+		# Let procd commit the new instance set before polling
+		sleep 1
 
 		# Wait for procd to launch naive-router (and create TUN device in tun mode)
 		tries=0
@@ -240,6 +272,7 @@ start_service() {
 
 		if [ "$ready" != "1" ]; then
 			logger -t naive-uot -p user.err "naive-router failed to become ready within timeout; skipping firewall/dnsmasq takeover"
+			restore_dnsmasq
 			exit 1
 		fi
 
@@ -248,7 +281,8 @@ start_service() {
 			[ "$cur_gen" = "$gen" ] || exit 0
 			setup_dnsmasq
 		else
-			logger -t naive-uot -p user.err "firewall setup failed; keeping dnsmasq intact"
+			logger -t naive-uot -p user.err "firewall setup failed; restoring dnsmasq"
+			restore_dnsmasq
 			exit 1
 		fi
 	) </dev/null >/dev/null 2>&1 &
@@ -263,6 +297,7 @@ stop_service() {
 
 reload_service() {
 	stop
+	sleep 1
 	start
 }
 

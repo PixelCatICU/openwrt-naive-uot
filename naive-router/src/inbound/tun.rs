@@ -19,7 +19,7 @@ pub mod stack {
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::sync::Notify;
 
@@ -258,7 +258,9 @@ pub mod stack {
         active_tuples: HashMap<(SocketAddr, SocketAddr), SocketHandle>,
         pub tun_notify: Arc<Notify>,
         tcp_buf_size: usize,
+        max_tcp_sockets: usize,
         ipv6_enabled: bool,
+        epoch: Instant,
     }
 
     impl TunStack {
@@ -277,7 +279,8 @@ pub mod stack {
                 .unwrap_or(0x4e61_6976_6555_6f54)
                 ^ 0x4e61_6976_6555_6f54;
             iface_cfg.random_seed = seed;
-            let mut iface = Interface::new(iface_cfg, &mut dev, SmolInstant::now());
+            let epoch = Instant::now();
+            let mut iface = Interface::new(iface_cfg, &mut dev, SmolInstant::from_micros(0));
             iface.set_any_ip(true);
 
             let (v4_ip, v4_pfx) =
@@ -300,6 +303,8 @@ pub mod stack {
                 let _ = iface.routes_mut().add_default_ipv6_route(v6_ip);
             }
 
+            let tcp_buf_size = tcp_buf_size.max(4096);
+            let max_tcp_sockets = if tcp_buf_size <= 16384 { 512 } else { 2048 };
             Self {
                 dev,
                 iface,
@@ -307,9 +312,17 @@ pub mod stack {
                 tcp_bridges: HashMap::new(),
                 active_tuples: HashMap::new(),
                 tun_notify: Arc::new(Notify::new()),
-                tcp_buf_size: tcp_buf_size.max(4096),
+                tcp_buf_size,
+                max_tcp_sockets,
                 ipv6_enabled,
+                epoch,
             }
+        }
+
+        /// Monotonic smoltcp clock immune to OpenWrt NTP wall-clock steps (`SmolInstant::now()` uses `SystemTime`).
+        fn smol_now(&self) -> SmolInstant {
+            let micros = self.epoch.elapsed().as_micros().min(i64::MAX as u128) as i64;
+            SmolInstant::from_micros(micros)
         }
 
         pub fn active_tcp_count(&self) -> usize {
@@ -335,6 +348,13 @@ pub mod stack {
                     payload: payload.to_vec(),
                 },
                 Some(IpPacketInfo::TcpSyn { src, dst }) => {
+                    // Flush any queued packets from the same batch first so RST/FIN transitions settle
+                    // before we inspect `old_dead` or open a temporary Listen socket.
+                    if !self.dev.rx_queue.is_empty() {
+                        let now = self.smol_now();
+                        self.iface.poll(now, &mut self.dev, &mut self.sockets);
+                    }
+
                     // Clean up stale tuple if the previous socket already closed / entered TimeWait
                     if let Some(&old_handle) = self.active_tuples.get(&(src, dst)) {
                         let old_dead = matches!(
@@ -348,6 +368,10 @@ pub mod stack {
                             self.dev.rx_queue.push_back(pkt.to_vec());
                             return IngestEvent::None;
                         }
+                    }
+
+                    if self.tcp_bridges.len() >= self.max_tcp_sockets {
+                        return IngestEvent::None;
                     }
 
                     let rx_buf = tcp::SocketBuffer::new(vec![0u8; self.tcp_buf_size]);
@@ -366,8 +390,8 @@ pub mod stack {
                     let handle = self.sockets.add(sock);
                     // Feed SYN immediately so smoltcp binds this exact socket to `src` (and rejects bad checksums)
                     self.dev.rx_queue.push_back(pkt.to_vec());
-                    self.iface
-                        .poll(SmolInstant::now(), &mut self.dev, &mut self.sockets);
+                    let now = self.smol_now();
+                    self.iface.poll(now, &mut self.dev, &mut self.sockets);
 
                     let state = self.sockets.get::<tcp::Socket>(handle).state();
                     if matches!(state, TcpState::Listen | TcpState::Closed) {
@@ -393,7 +417,7 @@ pub mod stack {
         /// Poll smoltcp, pump data between all active `VirtualTcpStream`s and smoltcp sockets,
         /// clean up closed sockets, and return the recommended delay before the next timer poll.
         pub fn poll_and_pump(&mut self) -> Duration {
-            let now = SmolInstant::now();
+            let now = self.smol_now();
             self.iface.poll(now, &mut self.dev, &mut self.sockets);
 
             let mut dead_handles = Vec::new();
@@ -471,7 +495,9 @@ pub mod stack {
                     }
                 }
 
-                if matches!(sock.state(), TcpState::Closed | TcpState::TimeWait) {
+                if matches!(sock.state(), TcpState::Closed | TcpState::TimeWait)
+                    && (st.to_app_closed || !sock.can_recv())
+                {
                     st.smol_closed = true;
                     st.to_app_eof = true;
                     woke_reader = true;
@@ -500,7 +526,7 @@ pub mod stack {
             }
 
             // Re-poll immediately so outgoing segments / FINs / ACKs enter tx_queue right away
-            let now2 = SmolInstant::now();
+            let now2 = self.smol_now();
             self.iface.poll(now2, &mut self.dev, &mut self.sockets);
 
             if self.tcp_bridges.is_empty() {
@@ -834,6 +860,25 @@ mod linux_tun {
 
     const IFF_TUN: libc::c_short = 0x0001;
     const IFF_NO_PI: libc::c_short = 0x1000;
+    // Linux `_IOW('T', 202, int)`: MIPS/PowerPC/SPARC use _IOC_WRITE=4 at shift 29 (0x8004_54ca);
+    // x86/ARM/aarch64/RISC-V use _IOC_WRITE=1 at shift 30 (0x4004_54ca).
+    #[cfg(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))]
+    const TUNSETIFF: libc::c_ulong = 0x8004_54ca;
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
     const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 
     #[repr(C)]

@@ -143,10 +143,35 @@ impl UdpRelayPool {
                 self.dispatch(client, orig_dst, target, payload, true).await;
             }
             Action::Direct => {
-                if is_fake_or_blocked {
-                    return;
-                }
-                self.dispatch(client, orig_dst, TargetAddr::Ip(orig_dst), payload, false)
+                let target = if is_fake_or_blocked {
+                    let Some(ref dom) = domain else {
+                        return;
+                    };
+                    let want_v6 = orig_dst.is_ipv6();
+                    let ips = if let Some(cached) = self.ctx.direct_dns_cache.get(dom) {
+                        cached
+                    } else {
+                        let resolved = self
+                            .ctx
+                            .dns
+                            .resolve_direct_ips(dom, self.ctx.cfg.ipv6 || want_v6)
+                            .await;
+                        if !resolved.is_empty() {
+                            self.ctx.direct_dns_cache.insert(dom, resolved.clone());
+                        }
+                        resolved
+                    };
+                    let Some(real_ip) = ips
+                        .into_iter()
+                        .find(|ip| ip.is_ipv6() == want_v6 && !self.ctx.dns.is_blocked_fakeip_leak(*ip))
+                    else {
+                        return;
+                    };
+                    TargetAddr::Ip(SocketAddr::new(real_ip, orig_dst.port()))
+                } else {
+                    TargetAddr::Ip(orig_dst)
+                };
+                self.dispatch(client, orig_dst, target, payload, false)
                     .await;
             }
         }
@@ -197,6 +222,23 @@ impl UdpRelayPool {
                     existing.last_active_ms.store(now_ms, Ordering::Relaxed);
                     let _ = existing.tx.try_send(packet);
                     return;
+                }
+            }
+
+            let max_sessions = if self.ctx.cfg.low_mem_mode { 512 } else { 2048 };
+            if map.len() >= max_sessions {
+                map.retain(|_, handle| {
+                    let last = handle.last_active_ms.load(Ordering::Relaxed);
+                    now_ms.saturating_sub(last) < 100_000 && !handle.tx.is_closed()
+                });
+                if map.len() >= max_sessions {
+                    if let Some(oldest_key) = map
+                        .iter()
+                        .min_by_key(|(_, h)| h.last_active_ms.load(Ordering::Relaxed))
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest_key);
+                    }
                 }
             }
 
@@ -323,8 +365,14 @@ async fn run_uot_session(
                     }
                 }
                 ctx.stats.tx_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                if writer.send_packet(&target, &data).await.is_err() {
-                    break;
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    writer.send_packet(&target, &data),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    _ => break,
                 }
             }
         }
@@ -350,6 +398,8 @@ async fn run_direct_udp_session(
     let sock_r = sock.clone();
     let stats_r = ctx.stats.clone();
     let last_r = last_active_ms.clone();
+    let fake_reverse = Arc::new(RwLock::new(HashMap::<SocketAddr, SocketAddr>::new()));
+    let fake_rev_r = fake_reverse.clone();
 
     let mut read_task = tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
@@ -358,9 +408,14 @@ async fn run_direct_udp_session(
         {
             last_r.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
             stats_r.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            let norm_peer = normalize_socket_addr(peer);
+            let src = {
+                let map = fake_rev_r.read().unwrap();
+                map.get(&norm_peer).copied().unwrap_or(norm_peer)
+            };
             if reply_tx
                 .send(UdpReply {
-                    src: normalize_socket_addr(peer),
+                    src,
                     dst: client,
                     payload: buf[..n].to_vec(),
                 })
@@ -376,14 +431,28 @@ async fn run_direct_udp_session(
         tokio::select! {
             _ = &mut read_task => break,
             maybe_pkt = rx.recv() => {
-                let Some((_, target, data)) = maybe_pkt else {
+                let Some((orig_dst, target, data)) = maybe_pkt else {
                     break;
                 };
                 last_active_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                 if let TargetAddr::Ip(sa) = target {
+                    let norm_sa = normalize_socket_addr(sa);
+                    if norm_sa != orig_dst {
+                        let mut map = fake_reverse.write().unwrap();
+                        if map.len() >= 512 {
+                            map.clear();
+                        }
+                        map.insert(norm_sa, orig_dst);
+                    }
                     ctx.stats.tx_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                    if sock.send_to(&data, normalize_socket_addr(sa)).await.is_err() {
-                        break;
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        sock.send_to(&data, norm_sa),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        _ => break,
                     }
                 }
             }

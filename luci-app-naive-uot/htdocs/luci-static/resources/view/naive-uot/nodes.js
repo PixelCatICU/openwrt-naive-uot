@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require dom';
 'require form';
 'require uci';
 'require ui';
@@ -42,14 +43,14 @@ return view.extend({
 							return naiveRpc.importNodes(text).then(function(res) {
 								ui.hideModal();
 								if (res && res.ok && res.imported > 0) {
-									ui.addNotification(null, E('p', _('成功导入 ') + res.imported + _(' 个节点！')), 'info');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('成功导入 ') + res.imported + _(' 个节点！'))), 'info');
 									window.location.reload();
 								} else {
-									ui.addNotification(null, E('p', ((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
 								}
 							}).catch(function(err) {
 								ui.hideModal();
-								ui.addNotification(null, E('p', _('导入节点失败：') + naiveRpc.errorMessage(err)), 'error');
+								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('导入节点失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('导入并保存'))
@@ -63,18 +64,41 @@ return view.extend({
 		naiveRpc.ensureStyles();
 
 		var m, s, o;
-		var activeSec = uci.get('naive-uot', 'main', 'active_node') || '';
-		var backupSec = uci.get('naive-uot', 'main', 'backup_node') || '';
-		var nodeCount = 0;
-		var activeRemark = '';
-		var backupRemark = '';
+		var summaryHost = E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' });
 
-		uci.sections('naive-uot', 'node', function(sec) {
-			nodeCount++;
-			var label = sec.remark || sec.server || sec['.name'];
-			if (sec['.name'] === activeSec) activeRemark = label;
-			if (sec['.name'] === backupSec) backupRemark = label;
-		});
+		var getActiveSec = function() {
+			return uci.get('naive-uot', 'main', 'active_node') || '';
+		};
+
+		var getBackupSec = function() {
+			return uci.get('naive-uot', 'main', 'backup_node') || '';
+		};
+
+		var renderSummary = function() {
+			var activeSec = getActiveSec();
+			var backupSec = getBackupSec();
+			var nodeCount = 0;
+			var activeRemark = '';
+			var backupRemark = '';
+
+			uci.sections('naive-uot', 'node', function(sec) {
+				nodeCount++;
+				var label = sec.remark || sec.server || sec['.name'];
+				if (sec['.name'] === activeSec) activeRemark = label;
+				if (sec['.name'] === backupSec) backupRemark = label;
+			});
+
+			var summaryBadges = [
+				E('span', { 'class': 'sr-badge sr-badge-neutral' }, String(nodeCount) + _(' 个节点')),
+				activeRemark
+					? E('span', { 'class': 'sr-badge sr-badge-blue' }, naiveRpc.textNode(_('主节点: ') + activeRemark))
+					: E('span', { 'class': 'sr-badge sr-badge-amber' }, _('未选择主节点'))
+			];
+			if (backupRemark) {
+				summaryBadges.push(E('span', { 'class': 'sr-badge sr-badge-amber' }, naiveRpc.textNode(_('备用: ') + backupRemark)));
+			}
+			dom.content(summaryHost, summaryBadges);
+		};
 
 		var setBtnLabel = function(btn, text) {
 			if (!btn) return;
@@ -105,30 +129,40 @@ return view.extend({
 		s.anonymous = true;
 		s.nodescriptions = true;
 		s.modaltitle = function(section_id) {
-			return _('编辑节点: ') + (uci.get('naive-uot', section_id, 'remark') || section_id);
+			return naiveRpc.textNode(_('编辑节点: ') + (uci.get('naive-uot', section_id, 'remark') || section_id));
 		};
 		s.handleRemove = function(section_id, ev) {
-			if (uci.get('naive-uot', 'main', 'active_node') === section_id) {
+			if (getActiveSec() === section_id) {
 				uci.set('naive-uot', 'main', 'active_node', '');
 			}
-			if (uci.get('naive-uot', 'main', 'backup_node') === section_id) {
+			if (getBackupSec() === section_id) {
 				uci.set('naive-uot', 'main', 'backup_node', '');
 			}
-			return form.GridSection.prototype.handleRemove.apply(this, arguments);
+			return Promise.resolve(form.GridSection.prototype.handleRemove.apply(this, arguments)).then(function(res) {
+				renderSummary();
+				return res;
+			});
+		};
+		var origRenderContents = s.renderContents;
+		s.renderContents = function() {
+			return Promise.resolve(origRenderContents.apply(this, arguments)).then(function(res) {
+				renderSummary();
+				return res;
+			});
 		};
 
 		o = s.option(form.DummyValue, '_role', _('状态'));
 		o.modalonly = false;
 		o.cfgvalue = function(sec) {
-			if (sec === activeSec) return _('主节点');
-			if (sec === backupSec) return _('备用节点');
+			if (sec === getActiveSec()) return _('主节点');
+			if (sec === getBackupSec()) return _('备用节点');
 			return _('闲置');
 		};
 		o.textvalue = function(sec) {
-			if (sec === activeSec) {
+			if (sec === getActiveSec()) {
 				return E('span', { 'class': 'sr-badge sr-badge-blue' }, '● ' + _('主节点'));
 			}
-			if (sec === backupSec) {
+			if (sec === getBackupSec()) {
 				return E('span', { 'class': 'sr-badge sr-badge-amber' }, '◎ ' + _('备用节点'));
 			}
 			return E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('闲置'));
@@ -159,7 +193,7 @@ return view.extend({
 		};
 
 		o = s.option(form.Value, 'port', _('端口'));
-		o.datatype = 'port';
+		o.datatype = 'range(1,65535)';
 		o.default = '443';
 		o.rmempty = false;
 
@@ -175,8 +209,10 @@ return view.extend({
 		o.value('1', _('UoT v1 (sp.udp-over-tcp.arpa — 兼容)'));
 		o.value('0', _('关闭 UDP 转发'));
 		o.default = '2';
+		o.rmempty = false;
 		o.textvalue = function(sec) {
-			var v = String(uci.get('naive-uot', sec, 'uot_version') || '2');
+			var raw = uci.get('naive-uot', sec, 'uot_version');
+			var v = (raw !== undefined && raw !== null && raw !== '') ? String(raw) : '2';
 			if (v === '2') return E('span', { 'class': 'sr-badge sr-badge-green' }, 'UoT v2');
 			if (v === '1') return E('span', { 'class': 'sr-badge sr-badge-blue' }, 'UoT v1');
 			return E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('关闭'));
@@ -209,8 +245,12 @@ return view.extend({
 		o.inputtitle = _('设为主节点');
 		o.inputstyle = 'action';
 		o.onclick = function(ev, sec) {
+			if (sec === getActiveSec()) {
+				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('当前节点已是主节点。'))), 'info');
+				return;
+			}
 			uci.set('naive-uot', 'main', 'active_node', sec);
-			if (uci.get('naive-uot', 'main', 'backup_node') === sec) {
+			if (getBackupSec() === sec) {
 				uci.set('naive-uot', 'main', 'backup_node', '');
 			}
 			var isEnabled = (uci.get('naive-uot', 'main', 'enabled') === '1');
@@ -218,13 +258,19 @@ return view.extend({
 				return uci.apply();
 			}).then(function() {
 				if (isEnabled) {
-					return naiveRpc.action('restart');
+					return naiveRpc.action('restart').then(function(res) {
+						if (res && res.ok === false) {
+							throw new Error(res.error || _('重启服务失败'));
+						}
+					});
 				}
 			}).then(function() {
-				ui.addNotification(null, E('p', isEnabled ? _('已切换活跃主节点并重载服务。') : _('已设为主节点（总开关关闭，未自动启动）。')), 'info');
+				ui.addNotification(null, E('p', {}, naiveRpc.textNode(isEnabled ? _('已切换活跃主节点并重载服务。') : _('已设为主节点（总开关关闭，未自动启动）。'))), 'info');
 				window.location.reload();
 			}).catch(function(err) {
-				ui.addNotification(null, E('p', _('切换主节点失败：') + naiveRpc.errorMessage(err)), 'error');
+				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('切换主节点失败：') + naiveRpc.errorMessage(err))), 'error');
+				uci.unload('naive-uot');
+				return uci.load('naive-uot').then(renderSummary).catch(function() {});
 			});
 		};
 
@@ -234,17 +280,17 @@ return view.extend({
 		o.inputstyle = 'neutral';
 		o.renderWidget = function(section_id, option_index, cfgvalue) {
 			var origTitle = this.inputtitle;
-			this.inputtitle = (section_id === backupSec) ? _('取消备用') : _('设为备用');
+			this.inputtitle = (section_id === getBackupSec()) ? _('取消备用') : _('设为备用');
 			var el = form.Button.prototype.renderWidget.call(this, section_id, option_index, cfgvalue);
 			this.inputtitle = origTitle;
 			return el;
 		};
 		o.onclick = function(ev, sec) {
-			if (sec === uci.get('naive-uot', 'main', 'active_node')) {
-				ui.addNotification(null, E('p', _('当前节点已是主节点，请选择其他节点作为备用节点。')), 'warning');
+			if (sec === getActiveSec()) {
+				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('当前节点已是主节点，请选择其他节点作为备用节点。'))), 'warning');
 				return;
 			}
-			var nextBackup = (uci.get('naive-uot', 'main', 'backup_node') === sec) ? '' : sec;
+			var nextBackup = (getBackupSec() === sec) ? '' : sec;
 			uci.set('naive-uot', 'main', 'backup_node', nextBackup);
 			var shouldRestart = (uci.get('naive-uot', 'main', 'enabled') === '1') &&
 				(uci.get('naive-uot', 'main', 'failover_enabled') === '1');
@@ -252,13 +298,19 @@ return view.extend({
 				return uci.apply();
 			}).then(function() {
 				if (shouldRestart) {
-					return naiveRpc.action('restart');
+					return naiveRpc.action('restart').then(function(res) {
+						if (res && res.ok === false) {
+							throw new Error(res.error || _('重启服务失败'));
+						}
+					});
 				}
 			}).then(function() {
-				ui.addNotification(null, E('p', nextBackup ? _('已设为故障转移备用节点。') : _('已取消备用节点设置。')), 'info');
+				ui.addNotification(null, E('p', {}, naiveRpc.textNode(nextBackup ? _('已设为故障转移备用节点。') : _('已取消备用节点设置。'))), 'info');
 				window.location.reload();
 			}).catch(function(err) {
-				ui.addNotification(null, E('p', _('更新备用节点失败：') + naiveRpc.errorMessage(err)), 'error');
+				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('更新备用节点失败：') + naiveRpc.errorMessage(err))), 'error');
+				uci.unload('naive-uot');
+				return uci.load('naive-uot').then(renderSummary).catch(function() {});
 			});
 		};
 
@@ -266,27 +318,52 @@ return view.extend({
 		o.modalonly = false;
 		o.inputtitle = _('延迟测速');
 		o.onclick = function(ev, sec) {
-			var btn = ev.currentTarget;
-			btn.disabled = true;
-			clearLatencyClasses(btn);
-			setBtnLabel(btn, _('测速中...'));
-			return naiveRpc.testNode(sec).then(function(res) {
-				btn.disabled = false;
+			var btn = ev && (ev.currentTarget || ev.target);
+			if (btn) {
+				btn.disabled = true;
 				clearLatencyClasses(btn);
+				setBtnLabel(btn, _('测速中...'));
+			}
+			return naiveRpc.testNode(sec).then(function(res) {
+				if (btn) {
+					btn.disabled = false;
+					clearLatencyClasses(btn);
+				}
 				if (res && res.ok) {
-					btn.classList.add(naiveRpc.latencyButtonClass(true, res.latency_ms));
-					setBtnLabel(btn, res.latency_ms + ' ms');
+					if (btn) {
+						btn.classList.add(naiveRpc.latencyButtonClass(true, res.latency_ms));
+						setBtnLabel(btn, res.latency_ms + ' ms');
+					}
 				} else {
-					btn.classList.add('sr-lat-red');
-					setBtnLabel(btn, _('超时'));
-					ui.addNotification(null, E('p', _('节点测速失败：') + ((res && res.detail) || 'timeout')), 'warning');
+					if (btn) {
+						btn.classList.add('sr-lat-red');
+						setBtnLabel(btn, _('超时'));
+					}
+					ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('节点测速失败：') + ((res && res.detail) || 'timeout'))), 'warning');
 				}
 			}).catch(function(err) {
-				btn.disabled = false;
-				clearLatencyClasses(btn);
-				btn.classList.add('sr-lat-red');
-				setBtnLabel(btn, _('超时'));
-				ui.addNotification(null, E('p', _('节点测速请求失败：') + naiveRpc.errorMessage(err)), 'error');
+				if (btn) {
+					btn.disabled = false;
+					clearLatencyClasses(btn);
+					btn.classList.add('sr-lat-red');
+					setBtnLabel(btn, _('超时'));
+				}
+				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('节点测速请求失败：') + naiveRpc.errorMessage(err))), 'error');
+			});
+		};
+
+		var origSave = m.save;
+		m.save = function() {
+			return Promise.resolve(origSave.apply(this, arguments)).then(function(res) {
+				renderSummary();
+				return res;
+			});
+		};
+		var origReset = m.reset;
+		m.reset = function() {
+			return Promise.resolve(origReset.apply(this, arguments)).then(function(res) {
+				renderSummary();
+				return res;
 			});
 		};
 
@@ -320,13 +397,13 @@ return view.extend({
 							}
 							return naiveRpc.importNodes(text).then(function(res) {
 								if (res && res.ok && res.imported > 0) {
-									ui.addNotification(null, E('p', _('成功导入 ') + res.imported + _(' 个节点！')), 'info');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('成功导入 ') + res.imported + _(' 个节点！'))), 'info');
 									window.location.reload();
 								} else {
-									ui.addNotification(null, E('p', ((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
 								}
 							}).catch(function(err) {
-								ui.addNotification(null, E('p', _('导入节点失败：') + naiveRpc.errorMessage(err)), 'error');
+								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('导入节点失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('导入并保存')),
@@ -340,19 +417,11 @@ return view.extend({
 				])
 			]);
 
-			var summaryBadges = [
-				E('span', { 'class': 'sr-badge sr-badge-neutral' }, String(nodeCount) + _(' 个节点')),
-				activeRemark
-					? E('span', { 'class': 'sr-badge sr-badge-blue' }, _('主节点: ') + activeRemark)
-					: E('span', { 'class': 'sr-badge sr-badge-amber' }, _('未选择主节点'))
-			];
-			if (backupRemark) {
-				summaryBadges.push(E('span', { 'class': 'sr-badge sr-badge-amber' }, _('备用: ') + backupRemark));
-			}
+			renderSummary();
 
 			var headerCard = E('div', { 'class': 'sr-card' }, [
 				E('div', { 'class': 'sr-row' }, [
-					E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' }, summaryBadges),
+					summaryHost,
 					E('div', { 'class': 'sr-row-right' }, [
 						E('button', {
 							'type': 'button',

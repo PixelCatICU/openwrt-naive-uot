@@ -96,6 +96,29 @@ is_safe_section() {
 	esac
 }
 
+is_safe_abs_path() {
+	case "$1" in
+		/*) ;;
+		*) return 1 ;;
+	esac
+	case "$1" in
+		*/|*..*|*[!A-Za-z0-9._/-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+is_update_running() {
+	_lock="/var/lock/naive-uot-upd.lock"
+	if [ -f "${_lock}/pid" ]; then
+		_holder="$(cat "${_lock}/pid" 2>/dev/null || true)"
+		case "$_holder" in
+			''|*[!0-9]*) return 1 ;;
+			*) kill -0 "$_holder" 2>/dev/null && return 0 ;;
+		esac
+	fi
+	return 1
+}
+
 is_valid_rule_name() {
 	case "$1" in
 		chinalist|chnroute|chnroute6|gfwlist|adblock|remote_whitelist|remote_blacklist|remote_blocklist) return 0 ;;
@@ -138,13 +161,14 @@ get_api_port() {
 
 http_get_local() {
 	url="$1"
+	tmo="${2:-8}"
 	out=""
 	if command -v curl >/dev/null 2>&1; then
-		out="$(curl -fsS --max-time 8 "$url" 2>/dev/null || true)"
+		out="$(curl -fsS --max-time "$tmo" "$url" 2>/dev/null || true)"
 	elif command -v uclient-fetch >/dev/null 2>&1; then
-		out="$(uclient-fetch -q -T 8 -O - "$url" 2>/dev/null || true)"
+		out="$(uclient-fetch -q -T "$tmo" -O - "$url" 2>/dev/null || true)"
 	elif command -v wget >/dev/null 2>&1; then
-		out="$(wget -q -T 8 -O - "$url" 2>/dev/null || true)"
+		out="$(wget -q -T "$tmo" -O - "$url" 2>/dev/null || true)"
 	fi
 	case "$out" in
 		\{*\}) printf '%s' "$out" ;;
@@ -203,9 +227,12 @@ EOF
 				active_node="$(uci -q get naive-uot.main.active_node || echo '')"
 				active_remark=""
 				if is_safe_section "$active_node" && [ "$(uci -q get "naive-uot.${active_node}" || echo '')" = "node" ]; then
-					active_remark="$(uci -q get "naive-uot.${active_node}.remark" || uci -q get "naive-uot.${active_node}.server" || echo "$active_node")"
+					active_remark="$(uci -q get "naive-uot.${active_node}.remark" || true)"
+					[ -n "$active_remark" ] || active_remark="$(uci -q get "naive-uot.${active_node}.server" || true)"
+					[ -n "$active_remark" ] || active_remark="$active_node"
 				fi
-				naive_bin="$(uci -q get naive-uot.main.naive_bin || echo /usr/bin/naive)"
+				naive_bin="$(uci -q get naive-uot.main.naive_bin || true)"
+				[ -n "$naive_bin" ] || naive_bin="/usr/bin/naive"
 				proxy_mode="$(uci -q get naive-uot.main.proxy_mode || echo tun)"
 				routing_mode="$(uci -q get naive-uot.main.routing_mode || echo bypass-cn)"
 				dns_mode="$(uci -q get naive-uot.dns.mode || echo realip)"
@@ -224,19 +251,15 @@ EOF
 				router_ver="not installed"
 				is_naive_running && naive_running="true"
 				is_router_running && router_running="true"
-				case "$naive_bin" in
-					/*)
-						if [ -f "$naive_bin" ] && [ -x "$naive_bin" ]; then
-							naive_exists="true"
-							if raw_nv="$("$naive_bin" --version 2>&1)"; then
-								naive_ver="$(printf '%s\n' "$raw_nv" | head -n 1)"
-								[ -n "$naive_ver" ] || naive_ver="unknown"
-							else
-								naive_ver="invalid binary"
-							fi
-						fi
-						;;
-				esac
+				if is_safe_abs_path "$naive_bin" && [ -f "$naive_bin" ] && [ -x "$naive_bin" ]; then
+					naive_exists="true"
+					if raw_nv="$("$naive_bin" --version 2>&1)"; then
+						naive_ver="$(printf '%s\n' "$raw_nv" | head -n 1)"
+						[ -n "$naive_ver" ] || naive_ver="unknown"
+					else
+						naive_ver="invalid binary"
+					fi
+				fi
 				if command -v naive-router >/dev/null 2>&1; then
 					if raw_rv="$(naive-router --version 2>&1)"; then
 						router_ver="$(printf '%s\n' "$raw_rv" | head -n 1)"
@@ -340,7 +363,7 @@ EOF
 					echo '{"direct_cn":{"ok":false,"latency_ms":0,"detail":"naive-router not running"},"proxy_tcp":{"ok":false,"latency_ms":0,"detail":"naive-router not running"},"proxy_uot":{"ok":false,"latency_ms":0,"detail":"naive-router not running"}}'
 				else
 					api_port="$(get_api_port)"
-					res="$(http_get_local "http://127.0.0.1:${api_port}/probe")"
+					res="$(http_get_local "http://127.0.0.1:${api_port}/probe" 18)"
 					if [ "$res" = "{}" ]; then
 						echo '{"direct_cn":{"ok":false,"latency_ms":0,"detail":"probe timeout"},"proxy_tcp":{"ok":false,"latency_ms":0,"detail":"probe timeout"},"proxy_uot":{"ok":false,"latency_ms":0,"detail":"probe timeout"}}'
 					else
@@ -355,14 +378,12 @@ EOF
 					echo '{"ok":false,"latency_ms":0,"detail":"invalid node section"}'
 					exit 0
 				fi
-				naive_bin="$(uci -q get naive-uot.main.naive_bin || echo /usr/bin/naive)"
-				case "$naive_bin" in
-					/*) ;;
-					*)
-						echo '{"ok":false,"latency_ms":0,"detail":"invalid naive binary path"}'
-						exit 0
-						;;
-				esac
+				naive_bin="$(uci -q get naive-uot.main.naive_bin || true)"
+				[ -n "$naive_bin" ] || naive_bin="/usr/bin/naive"
+				if ! is_safe_abs_path "$naive_bin"; then
+					echo '{"ok":false,"latency_ms":0,"detail":"invalid naive binary path"}'
+					exit 0
+				fi
 				if [ ! -f "$naive_bin" ] || [ ! -x "$naive_bin" ]; then
 					echo '{"ok":false,"latency_ms":0,"detail":"naive binary not installed"}'
 					exit 0
@@ -371,7 +392,7 @@ EOF
 				api_port="$(get_api_port)"
 				if [ "$sec" = "$active" ] && is_router_running && is_naive_running; then
 					primary_port="$(san_uint "$(uci -q get naive-uot.main.local_socks_port || echo 1080)" 1080 1 65535)"
-					res="$(http_get_local "http://127.0.0.1:${api_port}/test-socks?addr=127.0.0.1:${primary_port}")"
+					res="$(http_get_local "http://127.0.0.1:${api_port}/test-socks?addr=127.0.0.1:${primary_port}" 18)"
 					if [ "$res" = "{}" ]; then
 						echo '{"ok":false,"latency_ms":0,"detail":"probe failed"}'
 					else
@@ -393,12 +414,18 @@ EOF
 					padding="$(uci -q get "naive-uot.${sec}.padding" || echo 1)"
 					hip="$(uci -q get "naive-uot.${sec}.host_resolver_ip" || echo '')"
 					hip="$(printf '%s' "$hip" | tr -d ' \t\r\n')"
+					hip="${hip#\[}"; hip="${hip%\]}"
+					case "$hip" in
+						''|*[!0-9a-fA-F.:]*) hip="" ;;
+					esac
 					hdr="$(uci -q get "naive-uot.${sec}.extra_headers" || echo '')"
 					no_pq="$(uci -q get "naive-uot.${sec}.no_post_quantum" || echo 0)"
-					if [ -z "$srv" ]; then
-						echo '{"ok":false,"latency_ms":0,"detail":"missing server"}'
-						exit 0
-					fi
+					case "$srv" in
+						''|*/*|*\?*|*\#*|*@*)
+							echo '{"ok":false,"latency_ms":0,"detail":"invalid server"}'
+							exit 0
+							;;
+					esac
 
 					case "$srv" in
 						*:*) host_fmt="[${srv}]" ;;
@@ -411,7 +438,8 @@ EOF
 					uri="${proto}://${auth}${host_fmt}:${port}"
 					[ "$padding" = "0" ] && uri="${uri}?padding=0"
 
-					test_port=$((19180 + ($$ % 800)))
+					test_port=$((19200 + ($$ % 2000)))
+					[ "$test_port" = "$api_port" ] && test_port=$((test_port + 1))
 					tmp_cfg="/tmp/naive-test-$$.json"
 					pid=""
 					cleanup_test_node() {
@@ -438,15 +466,29 @@ EOF
 					"$naive_bin" "$tmp_cfg" </dev/null >/dev/null 2>&1 &
 					pid=$!
 
-					# Wait briefly for naive to initialize and verify it stayed alive
-					sleep 1
+					# Poll briefly for naive to bind its local SOCKS port and verify it stayed alive
+					port_hex="$(printf '%04X' "$test_port")"
+					ready=0
+					tries=0
+					while [ "$tries" -lt 12 ]; do
+						if ! kill -0 "$pid" 2>/dev/null; then
+							break
+						fi
+						if [ -r /proc/net/tcp ] && awk -v p="$port_hex" 'NR>1 && $4=="0A" && $2 ~ (":" p "$") { found=1; exit } END { exit found ? 0 : 1 }' /proc/net/tcp 2>/dev/null; then
+							ready=1
+							break
+						fi
+						sleep 0.2 2>/dev/null || { sleep 1; tries=$((tries + 4)); }
+						tries=$((tries + 1))
+					done
+
 					if ! kill -0 "$pid" 2>/dev/null; then
 						res='{"ok":false,"latency_ms":0,"detail":"naive failed to start"}'
 					elif is_router_running; then
-						res="$(http_get_local "http://127.0.0.1:${api_port}/test-socks?addr=127.0.0.1:${test_port}")"
+						res="$(http_get_local "http://127.0.0.1:${api_port}/test-socks?addr=127.0.0.1:${test_port}" 18)"
 						[ "$res" = "{}" ] && res='{"ok":false,"latency_ms":0,"detail":"connect failed"}'
 					elif command -v curl >/dev/null 2>&1; then
-						sec_f="$(curl -fsS --max-time 6 --socks5-hostname "127.0.0.1:${test_port}" -o /dev/null -w '%{time_total}' http://www.gstatic.com/generate_204 2>/dev/null || true)"
+						sec_f="$(curl -fsS --max-time 8 --socks5-hostname "127.0.0.1:${test_port}" -o /dev/null -w '%{time_total}' http://www.gstatic.com/generate_204 2>/dev/null || true)"
 						if [ -n "$sec_f" ]; then
 							ms="$(awk -v t="$sec_f" 'BEGIN { v = int(t * 1000 + 0.5); if (v < 1) v = 1; print v }')"
 							res="{\"ok\":true,\"latency_ms\":${ms},\"detail\":\"OK\"}"
@@ -470,6 +512,7 @@ EOF
 					exit 0
 				fi
 				parsed="$(printf '%s' "$text" | naive-router parse-uri 2>/dev/null || echo '[]')"
+				json_cleanup
 				if ! json_load "{\"items\":${parsed}}" 2>/dev/null || ! json_select items 2>/dev/null; then
 					echo '{"ok":false,"imported":0,"error":"failed to parse nodes"}'
 					exit 0
@@ -495,6 +538,13 @@ EOF
 					server="$(printf '%s' "$server" | tr -d ' \t\r\n')"
 					remark="$(printf '%s' "$remark" | tr -d '\r\n')"
 					hip="$(printf '%s' "$hip" | tr -d ' \t\r\n')"
+					hip="${hip#\[}"; hip="${hip%\]}"
+					case "$hip" in
+						*[!0-9a-fA-F.:]*) hip="" ;;
+					esac
+					case "$server" in
+						''|*/*|*\?*|*\#*|*@*) server="" ;;
+					esac
 					case "$protocol" in
 						https|quic) ;;
 						*) protocol="https" ;;
@@ -549,9 +599,15 @@ EOF
 				json_get_var d direct ""
 				json_get_var p proxy ""
 				json_get_var b block ""
-				printf '%s\n' "$d" | tr -d '\r' > "${RULES_DIR}/custom_direct.txt.tmp" && mv -f "${RULES_DIR}/custom_direct.txt.tmp" "${RULES_DIR}/custom_direct.txt"
-				printf '%s\n' "$p" | tr -d '\r' > "${RULES_DIR}/custom_proxy.txt.tmp" && mv -f "${RULES_DIR}/custom_proxy.txt.tmp" "${RULES_DIR}/custom_proxy.txt"
-				printf '%s\n' "$b" | tr -d '\r' > "${RULES_DIR}/custom_block.txt.tmp" && mv -f "${RULES_DIR}/custom_block.txt.tmp" "${RULES_DIR}/custom_block.txt"
+				if ! {
+					printf '%s\n' "$d" | tr -d '\r' > "${RULES_DIR}/custom_direct.txt.tmp" && mv -f "${RULES_DIR}/custom_direct.txt.tmp" "${RULES_DIR}/custom_direct.txt" &&
+					printf '%s\n' "$p" | tr -d '\r' > "${RULES_DIR}/custom_proxy.txt.tmp" && mv -f "${RULES_DIR}/custom_proxy.txt.tmp" "${RULES_DIR}/custom_proxy.txt" &&
+					printf '%s\n' "$b" | tr -d '\r' > "${RULES_DIR}/custom_block.txt.tmp" && mv -f "${RULES_DIR}/custom_block.txt.tmp" "${RULES_DIR}/custom_block.txt"
+				}; then
+					rm -f "${RULES_DIR}/custom_direct.txt.tmp" "${RULES_DIR}/custom_proxy.txt.tmp" "${RULES_DIR}/custom_block.txt.tmp"
+					echo '{"ok":false,"error":"failed to write custom rule files"}'
+					exit 0
+				fi
 				killall -HUP naive-router 2>/dev/null || pkill -HUP -x naive-router 2>/dev/null || true
 				if [ "$(uci -q get naive-uot.main.enabled || echo 0)" = "1" ] && is_router_running; then
 					"${SHARE_DIR}/firewall.sh" restart </dev/null >/dev/null 2>&1 &
@@ -581,11 +637,19 @@ EOF
 								fi
 								;;
 						esac
+						if is_update_running; then
+							echo '{"ok":false,"error":"another update is already in progress"}'
+							exit 0
+						fi
 						: > /tmp/naive-uot-update.log
 						"${SHARE_DIR}/updater.sh" update_naive "$name" </dev/null >/dev/null 2>&1 &
 						echo '{"ok":true,"started":true}'
 						;;
 					rules)
+						if is_update_running; then
+							echo '{"ok":false,"error":"another update is already in progress"}'
+							exit 0
+						fi
 						: > /tmp/naive-uot-update.log
 						"${SHARE_DIR}/updater.sh" update_rules </dev/null >/dev/null 2>&1 &
 						echo '{"ok":true,"started":true}'
@@ -593,6 +657,10 @@ EOF
 					rule)
 						if ! is_valid_rule_name "$name"; then
 							echo '{"ok":false,"error":"invalid rule name"}'
+							exit 0
+						fi
+						if is_update_running; then
+							echo '{"ok":false,"error":"another update is already in progress"}'
 							exit 0
 						fi
 						: > /tmp/naive-uot-update.log
@@ -604,9 +672,17 @@ EOF
 							echo '{"ok":false,"error":"invalid rule name"}'
 							exit 0
 						fi
+						if is_update_running; then
+							echo '{"ok":false,"error":"another update is already in progress"}'
+							exit 0
+						fi
 						"${SHARE_DIR}/updater.sh" rollback_rule "$name" >/dev/null 2>&1 && echo '{"ok":true}' || echo '{"ok":false,"error":"rollback failed"}'
 						;;
 					pkg)
+						if is_update_running; then
+							echo '{"ok":false,"error":"another update is already in progress"}'
+							exit 0
+						fi
 						: > /tmp/naive-uot-update.log
 						"${SHARE_DIR}/updater.sh" update_pkg </dev/null >/dev/null 2>&1 &
 						echo '{"ok":true,"started":true}'
@@ -653,10 +729,10 @@ EOF
 				fi
 				# Security: reject backups referencing any UCI package other than naive-uot
 				bad_pkg="$(printf '%s\n' "$clean_data" | awk '
-					/^[[:space:]]*package[[:space:]]+/ {
+					/^[[:space:]]*package([[:space:]]|$)/ {
 						pkg = $2
 						gsub(/[\047"]/, "", pkg)
-						if (pkg != "naive-uot") { print pkg; exit 0 }
+						if (pkg != "naive-uot") { print (pkg != "" ? pkg : "INVALID"); exit 0 }
 					}' || true)"
 				if [ -n "$bad_pkg" ]; then
 					echo '{"ok":false,"error":"backup contains disallowed UCI package"}'
@@ -664,6 +740,7 @@ EOF
 				fi
 				# Validate UCI syntax in an isolated staging dir before touching live config
 				chk_dir="/tmp/naive-uot-uci-chk-$$"
+				rm -rf "$chk_dir"
 				mkdir -p "$chk_dir"
 				: > "${chk_dir}/naive-uot"
 				if ! printf '%s\n' "$clean_data" | uci -c "$chk_dir" import naive-uot >/dev/null 2>&1; then
@@ -671,15 +748,24 @@ EOF
 					echo '{"ok":false,"error":"invalid UCI backup syntax"}'
 					exit 0
 				fi
-				chk_bin="$(uci -c "$chk_dir" -q get naive-uot.main.naive_bin || echo /usr/bin/naive)"
+				extra_pkgs="$(find "$chk_dir" -maxdepth 1 -type f ! -name 'naive-uot' 2>/dev/null | head -n 1 || true)"
+				if [ -n "$extra_pkgs" ]; then
+					rm -rf "$chk_dir"
+					echo '{"ok":false,"error":"backup contains disallowed UCI package"}'
+					exit 0
+				fi
+				if [ "$(uci -c "$chk_dir" -q get naive-uot.main || echo '')" != "main" ]; then
+					rm -rf "$chk_dir"
+					echo '{"ok":false,"error":"backup missing naive-uot main section"}'
+					exit 0
+				fi
+				chk_bin="$(uci -c "$chk_dir" -q get naive-uot.main.naive_bin || true)"
+				[ -n "$chk_bin" ] || chk_bin="/usr/bin/naive"
 				rm -rf "$chk_dir"
-				case "$chk_bin" in
-					/*) ;;
-					*)
-						echo '{"ok":false,"error":"invalid naive_bin path in backup"}'
-						exit 0
-						;;
-				esac
+				if ! is_safe_abs_path "$chk_bin"; then
+					echo '{"ok":false,"error":"invalid naive_bin path in backup"}'
+					exit 0
+				fi
 				if printf '%s\n' "$clean_data" | uci import naive-uot >/dev/null 2>&1 && uci commit naive-uot >/dev/null 2>&1; then
 					echo '{"ok":true}'
 				else

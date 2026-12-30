@@ -9,10 +9,60 @@ set -eu
 RULES_DIR="/etc/naive-uot/rules"
 META_DIR="/etc/naive-uot/rules/.meta"
 LOG_FILE="/tmp/naive-uot-update.log"
-TMP_DIR="/tmp/naive-uot-upd"
-PKG_VERSION="1.2.4"
+TMP_DIR="/tmp/naive-uot-upd.$$"
+LOCK_DIR="/var/lock/naive-uot-upd.lock"
+PKG_VERSION="1.2.5"
 
 mkdir -p "$RULES_DIR" "$META_DIR" "$TMP_DIR"
+trap 'rm -rf "$TMP_DIR"; if [ "$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "$LOCK_DIR"; fi' EXIT INT TERM
+
+acquire_update_lock() {
+	mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		holder="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+		if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+			log "WARN: another update is already in progress (PID ${holder}); skipping"
+			return 1
+		fi
+		rm -rf "$LOCK_DIR"
+		if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+			log "WARN: failed to acquire update lock"
+			return 1
+		fi
+	fi
+	printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+	return 0
+}
+
+san_uint() {
+	val="$1"
+	def="$2"
+	min="${3:-0}"
+	max="${4:-}"
+	case "$val" in
+		''|*[!0-9]*) printf '%s' "$def"; return 0 ;;
+	esac
+	if [ "$val" -lt "$min" ] 2>/dev/null; then
+		printf '%s' "$def"
+		return 0
+	fi
+	if [ -n "$max" ] && [ "$val" -gt "$max" ] 2>/dev/null; then
+		printf '%s' "$def"
+		return 0
+	fi
+	printf '%s' "$val"
+}
+
+is_safe_abs_path() {
+	case "$1" in
+		/*) ;;
+		*) return 1 ;;
+	esac
+	case "$1" in
+		*/|*..*|*[!A-Za-z0-9._/-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
 
 json_esc() {
 	printf '%s.' "$1" | LC_ALL=C awk '
@@ -80,6 +130,7 @@ get_github_repo() {
 
 get_github_proxy() {
 	p="$(uci -q get naive-uot.update.github_proxy || echo '')"
+	p="$(printf '%s' "$p" | tr -d ' \t\r\n')"
 	case "$p" in
 		http://*|https://*)
 			case "$p" in
@@ -138,37 +189,51 @@ download_file() {
 	raw_url="$1"
 	dest="$2"
 	use_local="$(uci -q get naive-uot.update.use_local_proxy || echo 1)"
-	socks_port="$(uci -q get naive-uot.main.local_socks_port || echo 1080)"
+	socks_port="$(san_uint "$(uci -q get naive-uot.main.local_socks_port || echo 1080)" 1080 1 65535)"
 	mixed_enabled="$(uci -q get naive-uot.main.mixed_enabled || echo 1)"
-	mixed_port="$(uci -q get naive-uot.main.mixed_port || echo 1088)"
+	mixed_port="$(san_uint "$(uci -q get naive-uot.main.mixed_port || echo 1088)" 1088 1 65535)"
 	mirror_url="$(apply_mirror "$raw_url")"
 
 	if command -v curl >/dev/null 2>&1; then
 		# 1. Try via local proxy if running and enabled
 		if [ "$use_local" = "1" ] && [ "$mixed_enabled" = "1" ] && is_router_running; then
-			if curl -fsSL --connect-timeout 10 --max-time 90 --socks5-hostname "127.0.0.1:${mixed_port}" -o "$dest" "$raw_url" 2>/dev/null; then
+			if curl -fsSL --connect-timeout 12 --max-time 180 --socks5-hostname "127.0.0.1:${mixed_port}" -o "$dest" "$raw_url" 2>/dev/null; then
 				return 0
 			fi
 		fi
 		if [ "$use_local" = "1" ] && is_naive_running; then
-			if curl -fsSL --connect-timeout 10 --max-time 90 --socks5-hostname "127.0.0.1:${socks_port}" -o "$dest" "$raw_url" 2>/dev/null; then
+			if curl -fsSL --connect-timeout 12 --max-time 180 --socks5-hostname "127.0.0.1:${socks_port}" -o "$dest" "$raw_url" 2>/dev/null; then
 				return 0
 			fi
 		fi
 		# 2. Try mirror URL (or direct URL)
-		if curl -fsSL --connect-timeout 10 --max-time 90 -o "$dest" "$mirror_url" 2>/dev/null; then
+		if curl -fsSL --connect-timeout 12 --max-time 180 -o "$dest" "$mirror_url" 2>/dev/null; then
 			return 0
 		fi
 		# 3. Fallback to raw URL if mirror differed
 		if [ "$mirror_url" != "$raw_url" ]; then
-			curl -fsSL --connect-timeout 10 --max-time 90 -o "$dest" "$raw_url" 2>/dev/null
+			curl -fsSL --connect-timeout 12 --max-time 180 -o "$dest" "$raw_url" 2>/dev/null
 			return $?
 		fi
 		return 1
 	elif command -v uclient-fetch >/dev/null 2>&1; then
-		uclient-fetch -T 30 -O "$dest" "$mirror_url"
+		if uclient-fetch -T 30 -O "$dest" "$mirror_url" 2>/dev/null; then
+			return 0
+		fi
+		if [ "$mirror_url" != "$raw_url" ]; then
+			uclient-fetch -T 30 -O "$dest" "$raw_url" 2>/dev/null
+			return $?
+		fi
+		return 1
 	elif command -v wget >/dev/null 2>&1; then
-		wget -T 30 -O "$dest" "$mirror_url"
+		if wget -T 30 -O "$dest" "$mirror_url" 2>/dev/null; then
+			return 0
+		fi
+		if [ "$mirror_url" != "$raw_url" ]; then
+			wget -T 30 -O "$dest" "$raw_url" 2>/dev/null
+			return $?
+		fi
+		return 1
 	else
 		return 1
 	fi
@@ -192,10 +257,11 @@ verify_sha256_if_available() {
 
 	expected="$(awk -v target="$asset_name" '
 		{
+			sub(/\r$/, "")
 			f = $2
 			sub(/^\*/, "", f)
 			sub(/^.*\//, "", f)
-			if (f == target && $1 ~ /^[0-9a-fA-F]{64}$/) {
+			if (f == target && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/) {
 				print tolower($1)
 				exit
 			}
@@ -214,21 +280,35 @@ verify_sha256_if_available() {
 
 detect_openwrt_arch() {
 	if [ -f /etc/openwrt_release ]; then
-		arch="$(sed -n "s/^DISTRIB_ARCH=['\"]*\([^'\"]*\)['\"]*/\1/p" /etc/openwrt_release | head -n 1)"
+		arch="$(sed -n "s/^DISTRIB_ARCH=['\"]*\([^'\"[:space:]]*\)['\"]*.*/\1/p" /etc/openwrt_release 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+		if [ -n "$arch" ]; then
+			printf '%s' "$arch"
+			return 0
+		fi
+	fi
+	if [ -f /etc/os-release ]; then
+		arch="$(sed -n "s/^OPENWRT_ARCH=['\"]*\([^'\"[:space:]]*\)['\"]*.*/\1/p" /etc/os-release 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+		if [ -n "$arch" ]; then
+			printf '%s' "$arch"
+			return 0
+		fi
+	fi
+	if [ -r /etc/apk/arch ]; then
+		arch="$(tr -d ' \t\r\n' < /etc/apk/arch 2>/dev/null || true)"
 		if [ -n "$arch" ]; then
 			printf '%s' "$arch"
 			return 0
 		fi
 	fi
 	if command -v apk >/dev/null 2>&1; then
-		arch="$(apk --print-arch 2>/dev/null | head -n 1 || true)"
+		arch="$(apk --print-arch 2>/dev/null | tr -d '\r' | head -n 1 || true)"
 		if [ -n "$arch" ]; then
 			printf '%s' "$arch"
 			return 0
 		fi
 	fi
 	if command -v opkg >/dev/null 2>&1; then
-		arch="$(opkg print-architecture | awk '$1=="arch" && $2!="all" && $2!="noarch" {a=$2} END{print a}')"
+		arch="$(opkg print-architecture 2>/dev/null | awk '$1=="arch" && $2!="all" && $2!="noarch" {a=$2} END{print a}' || true)"
 		if [ -n "$arch" ]; then
 			printf '%s' "$arch"
 			return 0
@@ -317,6 +397,13 @@ update_single_rule() {
 		log "SKIP: ${name} has no URL configured"
 		return 0
 	fi
+	case "$url" in
+		http://*|https://*) ;;
+		*)
+			log "ERROR: unsupported URL scheme for ${name}: ${url}"
+			return 1
+			;;
+	esac
 
 	tmp="${TMP_DIR}/${fname}.new"
 	rm -f "$tmp"
@@ -375,19 +462,21 @@ rollback_single_rule() {
 update_all_rules() {
 	ok=0
 	fail=0
-	for pair in \
-		"chinalist:enable_chinalist" \
-		"chnroute:enable_chnroute" \
-		"chnroute6:enable_chnroute" \
-		"gfwlist:enable_gfwlist" \
-		"adblock:enable_adblock" \
-		"remote_whitelist:enable_remote_whitelist" \
-		"remote_blacklist:enable_remote_blacklist" \
-		"remote_blocklist:enable_remote_blocklist"
+	for spec in \
+		"chinalist:enable_chinalist:1" \
+		"chnroute:enable_chnroute:1" \
+		"chnroute6:enable_chnroute:1" \
+		"gfwlist:enable_gfwlist:1" \
+		"adblock:enable_adblock:1" \
+		"remote_whitelist:enable_remote_whitelist:0" \
+		"remote_blacklist:enable_remote_blacklist:0" \
+		"remote_blocklist:enable_remote_blocklist:0"
 	do
-		rname="${pair%%:*}"
-		en_opt="${pair#*:}"
-		if [ "$(uci -q get "naive-uot.rules.${en_opt}" || echo 0)" = "1" ]; then
+		rname="${spec%%:*}"
+		rest="${spec#*:}"
+		en_opt="${rest%%:*}"
+		en_def="${rest#*:}"
+		if [ "$(uci -q get "naive-uot.rules.${en_opt}" || echo "$en_def")" = "1" ]; then
 			if update_single_rule "$rname"; then
 				ok=$((ok + 1))
 			else
@@ -440,12 +529,16 @@ install_and_verify_naive_bin() {
 
 	was_enabled="$(uci -q get naive-uot.main.enabled || echo 0)"
 	if [ -f "$naive_bin" ] && [ -x "$naive_bin" ]; then
-		cp -f "$naive_bin" "${naive_bin}.bak"
+		if ! cp -f "$naive_bin" "${naive_bin}.bak"; then
+			rm -f "${naive_bin}.bak"
+			log "ERROR: failed to back up existing naive binary in $(dirname "$naive_bin")"
+			return 1
+		fi
 	fi
 
 	# Stage in target directory first so rename(2) is atomic and avoids ETXTBSY across filesystems
 	if ! cp -f "$new_bin" "${naive_bin}.new"; then
-		rm -f "${naive_bin}.new"
+		rm -f "${naive_bin}.new" "${naive_bin}.bak"
 		log "ERROR: failed to stage new naive binary in $(dirname "$naive_bin")"
 		return 1
 	fi
@@ -455,8 +548,21 @@ install_and_verify_naive_bin() {
 	if [ "$was_enabled" = "1" ]; then
 		log "Restarting naive-uot to verify new naive binary..."
 		/etc/init.d/naive-uot restart >/dev/null 2>&1 || true
-		sleep 3
-		if ! is_naive_running; then
+		up=0
+		tries=0
+		while [ "$tries" -lt 10 ]; do
+			sleep 1
+			if is_naive_running; then
+				# Re-check after a short settle to ensure it did not crash immediately
+				sleep 2
+				if is_naive_running; then
+					up=1
+					break
+				fi
+			fi
+			tries=$((tries + 1))
+		done
+		if [ "$up" != "1" ]; then
 			log "ERROR: naive failed to start after upgrade; rolling back to backup!"
 			if [ -x "${naive_bin}.bak" ]; then
 				mv -f "${naive_bin}.bak" "$naive_bin"
@@ -465,6 +571,8 @@ install_and_verify_naive_bin() {
 			return 1
 		fi
 	fi
+	# Remove backup after successful verification so router Flash is not permanently consumed
+	rm -f "${naive_bin}.bak"
 	log "SUCCESS: naive updated via ${source_label} to ${new_ver}"
 	return 0
 }
@@ -473,19 +581,28 @@ try_synced_naive_fallback() {
 	arch="$1"
 	arch_base="$2"
 	naive_bin="$3"
+	target_tag="${4:-}"
 	repo="$(get_github_repo)"
 	sync_json="${TMP_DIR}/naive_sync_release.json"
 
-	if ! download_file "https://api.github.com/repos/${repo}/releases/tags/naive-latest" "$sync_json" 2>/dev/null; then
+	sync_tag="naive-latest"
+	[ -n "$target_tag" ] && sync_tag="naive-${target_tag}"
+	if ! download_file "https://api.github.com/repos/${repo}/releases/tags/${sync_tag}" "$sync_json" 2>/dev/null; then
 		rm -f "$sync_json"
 		return 1
 	fi
 
 	# Prefer .ipk (extractable with BusyBox tar -xzf, zero xz/opkg dependencies)
-	ipk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch}\.ipk$" | head -n 1 || true)"
-	if [ -z "$ipk_url" ]; then
-		ipk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch_base}.*\.ipk$" | head -n 1 || true)"
-	fi
+	# Match exact arch first, then arch_base_generic, then arch_base fallback
+	ipk_url=""
+	for pat in \
+		"naiveproxy_.*_${arch}\.ipk$" \
+		"naiveproxy_.*_${arch_base}_generic\.ipk$" \
+		"naiveproxy_.*_${arch_base}.*\.ipk$"
+	do
+		ipk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "$pat" | head -n 1 || true)"
+		[ -n "$ipk_url" ] && break
+	done
 	if [ -n "$ipk_url" ]; then
 		ipk_name="$(basename "$ipk_url")"
 		log "Using synced naiveproxy IPK fallback: ${ipk_name}"
@@ -515,7 +632,7 @@ try_synced_naive_fallback() {
 		new_bin="$(find "$extract_dir" -type f -name naive | head -n 1 || true)"
 		if [ -n "$new_bin" ]; then
 			rc=0
-			install_and_verify_naive_bin "$new_bin" "$naive_bin" "naive-latest IPK" || rc=$?
+			install_and_verify_naive_bin "$new_bin" "$naive_bin" "${sync_tag} IPK" || rc=$?
 			rm -rf "$ipk_file" "$extract_dir" "$sync_json"
 			return "$rc"
 		fi
@@ -524,10 +641,15 @@ try_synced_naive_fallback() {
 
 	# Secondary fallback: synced OpenWrt .apk when apk CLI is installed
 	if command -v apk >/dev/null 2>&1; then
-		apk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch}\.apk$" | head -n 1 || true)"
-		if [ -z "$apk_url" ]; then
-			apk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "naiveproxy_.*_${arch_base}.*\.apk$" | head -n 1 || true)"
-		fi
+		apk_url=""
+		for pat in \
+			"naiveproxy_.*_${arch}\.apk$" \
+			"naiveproxy_.*_${arch_base}_generic\.apk$" \
+			"naiveproxy_.*_${arch_base}.*\.apk$"
+		do
+			apk_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$sync_json" | cut -d'"' -f4 | grep -E "$pat" | head -n 1 || true)"
+			[ -n "$apk_url" ] && break
+		done
 		if [ -n "$apk_url" ]; then
 			apk_name="$(basename "$apk_url")"
 			log "Using synced naiveproxy APK fallback: ${apk_name}"
@@ -552,7 +674,7 @@ try_synced_naive_fallback() {
 			new_bin="$(find "$extract_dir" -type f -name naive | head -n 1 || true)"
 			if [ -n "$new_bin" ]; then
 				rc=0
-				install_and_verify_naive_bin "$new_bin" "$naive_bin" "naive-latest APK" || rc=$?
+				install_and_verify_naive_bin "$new_bin" "$naive_bin" "${sync_tag} APK" || rc=$?
 				rm -rf "$apk_file" "$extract_dir" "$sync_json"
 				return "$rc"
 			fi
@@ -575,14 +697,12 @@ update_naive_core() {
 		esac
 	fi
 
-	naive_bin="$(uci -q get naive-uot.main.naive_bin || echo /usr/bin/naive)"
-	case "$naive_bin" in
-		/*) ;;
-		*)
-			log "ERROR: invalid naive_bin path: ${naive_bin}"
-			return 1
-			;;
-	esac
+	naive_bin="$(uci -q get naive-uot.main.naive_bin || true)"
+	[ -n "$naive_bin" ] || naive_bin="/usr/bin/naive"
+	if ! is_safe_abs_path "$naive_bin"; then
+		log "ERROR: invalid naive_bin path: ${naive_bin}"
+		return 1
+	fi
 	bin_dir="$(dirname "$naive_bin")"
 
 	# Check free space BEFORE creating directories (check_free_space_kb walks up existing ancestors)
@@ -615,6 +735,7 @@ update_naive_core() {
 		"openwrt-${arch}-static\.tar\.xz" \
 		"openwrt-${arch}\.tar\.xz" \
 		"openwrt-${arch_base}_generic-static\.tar\.xz" \
+		"openwrt-${arch_base}_generic\.tar\.xz" \
 		"openwrt-${arch_base}\.tar\.xz"
 	do
 		asset_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$rel_json" | cut -d'"' -f4 | grep -E "$pat" | head -n 1 || true)"
@@ -622,7 +743,7 @@ update_naive_core() {
 	done
 
 	if [ -z "$asset_url" ]; then
-		if try_synced_naive_fallback "$arch" "$arch_base" "$naive_bin"; then
+		if try_synced_naive_fallback "$arch" "$arch_base" "$naive_bin" "$target_tag"; then
 			rm -f "$rel_json"
 			return 0
 		fi
@@ -650,9 +771,9 @@ update_naive_core() {
 	fi
 
 	if ! extract_tar_xz "$tarball" "$extract_dir"; then
-		log "WARN: failed to extract .tar.xz (no xz support); trying synced naive-latest fallback..."
+		log "WARN: failed to extract .tar.xz (no xz support); trying synced naive fallback..."
 		rm -rf "$tarball" "$extract_dir"
-		if try_synced_naive_fallback "$arch" "$arch_base" "$naive_bin"; then
+		if try_synced_naive_fallback "$arch" "$arch_base" "$naive_bin" "$target_tag"; then
 			rm -f "$rel_json"
 			return 0
 		fi
@@ -684,17 +805,22 @@ update_pkg_self() {
 	fi
 
 	arch="$(detect_openwrt_arch)"
-	if command -v apk >/dev/null 2>&1 && ! command -v opkg >/dev/null 2>&1; then
+	if command -v apk >/dev/null 2>&1 && { ! command -v opkg >/dev/null 2>&1 || [ -f /lib/apk/db/installed ]; }; then
 		pkg_ext="apk"
 	else
 		pkg_ext="ipk"
 	fi
 
-	router_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$rel_json" | cut -d'"' -f4 | grep -E "naive-router_.*_${arch}\.${pkg_ext}$" | head -n 1 || true)"
-	if [ -z "$router_url" ]; then
-		arch_base="$(printf '%s' "$arch" | sed 's/_.*//')"
-		router_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$rel_json" | cut -d'"' -f4 | grep -E "naive-router_.*_${arch_base}.*\.${pkg_ext}$" | head -n 1 || true)"
-	fi
+	arch_base="$(printf '%s' "$arch" | sed 's/_.*//')"
+	router_url=""
+	for pat in \
+		"naive-router_.*_${arch}\.${pkg_ext}$" \
+		"naive-router_.*_${arch_base}_generic\.${pkg_ext}$" \
+		"naive-router_.*_${arch_base}.*\.${pkg_ext}$"
+	do
+		router_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$rel_json" | cut -d'"' -f4 | grep -E "$pat" | head -n 1 || true)"
+		[ -n "$router_url" ] && break
+	done
 	luci_url="$(grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' "$rel_json" | cut -d'"' -f4 | grep -E "luci-app-naive-uot_.*_(all|noarch)\.${pkg_ext}$" | head -n 1 || true)"
 
 	if [ -z "$router_url" ] && [ -z "$luci_url" ]; then
@@ -758,27 +884,25 @@ update_pkg_self() {
 
 	rm -f "$router_file" "$luci_file" "$rel_json"
 	if [ "$(uci -q get naive-uot.main.enabled || echo 0)" = "1" ]; then
+		/etc/init.d/naive-uot enable >/dev/null 2>&1 || true
 		/etc/init.d/naive-uot restart >/dev/null 2>&1 || true
 	fi
 	log "SUCCESS: package self-update complete"
 }
 
 check_versions_json() {
-	naive_bin="$(uci -q get naive-uot.main.naive_bin || echo /usr/bin/naive)"
+	naive_bin="$(uci -q get naive-uot.main.naive_bin || true)"
+	[ -n "$naive_bin" ] || naive_bin="/usr/bin/naive"
 	repo="$(get_github_repo)"
 	naive_local="not installed"
-	case "$naive_bin" in
-		/*)
-			if [ -f "$naive_bin" ] && [ -x "$naive_bin" ]; then
-				if raw_v="$("$naive_bin" --version 2>&1)"; then
-					naive_local="$(printf '%s\n' "$raw_v" | head -n 1)"
-					[ -n "$naive_local" ] || naive_local="unknown"
-				else
-					naive_local="invalid binary"
-				fi
-			fi
-			;;
-	esac
+	if is_safe_abs_path "$naive_bin" && [ -f "$naive_bin" ] && [ -x "$naive_bin" ]; then
+		if raw_v="$("$naive_bin" --version 2>&1)"; then
+			naive_local="$(printf '%s\n' "$raw_v" | head -n 1)"
+			[ -n "$naive_local" ] || naive_local="unknown"
+		else
+			naive_local="invalid binary"
+		fi
+	fi
 	router_local="not installed"
 	if command -v naive-router >/dev/null 2>&1; then
 		if raw_rv="$(naive-router --version 2>&1)"; then
@@ -828,13 +952,13 @@ run_cron() {
 }
 
 case "${1:-}" in
-	update_naive)  update_naive_core "${2:-}" ;;
-	update_rules)  update_all_rules ;;
-	update_rule)   update_single_rule "${2:-}" ;;
-	rollback_rule) rollback_single_rule "${2:-}" ;;
-	update_pkg)    update_pkg_self ;;
+	update_naive)  acquire_update_lock || exit 1; update_naive_core "${2:-}" ;;
+	update_rules)  acquire_update_lock || exit 1; update_all_rules ;;
+	update_rule)   acquire_update_lock || exit 1; update_single_rule "${2:-}" ;;
+	rollback_rule) acquire_update_lock || exit 1; rollback_single_rule "${2:-}" ;;
+	update_pkg)    acquire_update_lock || exit 1; update_pkg_self ;;
 	check)         check_versions_json ;;
-	cron)          run_cron ;;
+	cron)          acquire_update_lock || exit 0; run_cron ;;
 	*)
 		echo "Usage: $0 {update_naive [tag]|update_rules|update_rule <name>|rollback_rule <name>|update_pkg|check|cron}" >&2
 		exit 1

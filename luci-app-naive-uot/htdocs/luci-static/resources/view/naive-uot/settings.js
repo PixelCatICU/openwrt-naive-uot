@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require dom';
 'require form';
 'require uci';
 'require ui';
@@ -32,7 +33,7 @@ return view.extend({
 		activeOpt = s.taboption('general', form.ListValue, 'active_node', _('主用节点'));
 		activeOpt.value('', _('-- 请选择主节点 --'));
 		uci.sections('naive-uot', 'node', function(sec) {
-			activeOpt.value(sec['.name'], (sec.remark || sec.server) + ' (' + (sec.server || '') + ':' + (sec.port || 443) + ')');
+			activeOpt.value(sec['.name'], (sec.remark || sec.server || sec['.name']) + ' (' + (sec.server || '') + ':' + (sec.port || 443) + ')');
 		});
 
 		o = s.taboption('general', form.Flag, 'failover_enabled', _('开启主备节点自动故障转移'));
@@ -43,10 +44,13 @@ return view.extend({
 		o.depends('failover_enabled', '1');
 		o.value('', _('-- 无备用节点 --'));
 		uci.sections('naive-uot', 'node', function(sec) {
-			o.value(sec['.name'], (sec.remark || sec.server) + ' (' + (sec.server || '') + ':' + (sec.port || 443) + ')');
+			o.value(sec['.name'], (sec.remark || sec.server || sec['.name']) + ' (' + (sec.server || '') + ':' + (sec.port || 443) + ')');
 		});
 		o.validate = function(section_id, value) {
-			var curActive = activeOpt.formvalue(section_id) || uci.get('naive-uot', 'main', 'active_node') || '';
+			var formActive = activeOpt.formvalue(section_id);
+			var curActive = (formActive !== undefined && formActive !== null)
+				? formActive
+				: (uci.get('naive-uot', 'main', 'active_node') || '');
 			if (value && curActive && value === curActive) {
 				return _('备用节点不能与主用节点相同');
 			}
@@ -97,8 +101,9 @@ return view.extend({
 		o.default = '/usr/bin/naive';
 		o.description = _('Flash 空间紧张的路由器可改为 /tmp/naive（内存盘）或 U 盘挂载路径。');
 		o.validate = function(section_id, value) {
-			if (!value || value.charAt(0) !== '/') {
-				return _('naive 内核路径必须是以 / 开头的绝对路径');
+			var v = (value || '').trim();
+			if (!v || v.charAt(0) !== '/' || v === '/' || /[\s\r\n]/.test(value || '')) {
+				return _('naive 内核路径必须是以 / 开头的有效绝对路径且不能包含空白字符');
 			}
 			return true;
 		};
@@ -108,7 +113,7 @@ return view.extend({
 
 		o = s.taboption('advanced', form.Value, 'mixed_port', _('局域网混合代理端口'));
 		o.depends('mixed_enabled', '1');
-		o.datatype = 'port';
+		o.datatype = 'range(1,65535)';
 		o.default = '1088';
 
 		o = s.taboption('advanced', form.Value, 'tun_mtu', _('TUN 网卡 MTU'));
@@ -116,7 +121,7 @@ return view.extend({
 		o.default = '1500';
 
 		o = s.taboption('advanced', form.Value, 'tproxy_port', _('TProxy 监听端口'));
-		o.datatype = 'port';
+		o.datatype = 'range(1,65535)';
 		o.default = '1082';
 
 		// 2. DNS Section
@@ -148,32 +153,59 @@ return view.extend({
 		o = s.option(form.Flag, 'adblock_enabled', _('DNS 层广告拦截 (返回 NXDOMAIN)'));
 		o.default = '1';
 
-		return m.render().then(function(el) {
-			el.classList.add('sr-page');
-
+		var summaryRowHost = E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' });
+		var renderSummary = function() {
 			var enabled = (uci.get('naive-uot', 'main', 'enabled') === '1');
 			var proxyMode = (uci.get('naive-uot', 'main', 'proxy_mode') || 'tun').toUpperCase();
 			var routingMode = uci.get('naive-uot', 'main', 'routing_mode') || 'bypass-cn';
 			var dnsMode = uci.get('naive-uot', 'dns', 'mode') || 'realip';
 			var udpEnabled = (uci.get('naive-uot', 'main', 'udp_enabled') !== '0');
-			var uotVer = uci.get('naive-uot', 'main', 'uot_version') || '2';
+			var activeNodeId = uci.get('naive-uot', 'main', 'active_node') || '';
+			var nodeUot = activeNodeId ? uci.get('naive-uot', activeNodeId, 'uot_version') : '';
+			var uotVer = (nodeUot !== undefined && nodeUot !== null && nodeUot !== '')
+				? String(nodeUot)
+				: (uci.get('naive-uot', 'main', 'uot_version') || '2');
+			var effectiveUdp = udpEnabled && uotVer !== '0';
 			var failover = (uci.get('naive-uot', 'main', 'failover_enabled') === '1');
 
+			var badges = [
+				E('span', { 'class': 'sr-badge ' + (enabled ? 'sr-badge-green' : 'sr-badge-neutral') },
+					enabled ? _('总开关：已开启') : _('总开关：已关闭')),
+				E('span', { 'class': 'sr-badge sr-badge-blue' }, naiveRpc.textNode(proxyMode)),
+				E('span', { 'class': 'sr-badge sr-badge-blue' },
+					naiveRpc.textNode(naiveRpc.modeShortLabels[routingMode] || routingMode)),
+				E('span', { 'class': 'sr-badge sr-badge-neutral' },
+					'DNS: ' + (dnsMode === 'fakeip' ? 'FakeIP' : 'Real-IP')),
+				E('span', { 'class': 'sr-badge ' + (effectiveUdp ? 'sr-badge-green' : 'sr-badge-neutral') },
+					naiveRpc.textNode(effectiveUdp ? ('UoT v' + uotVer) : _('UDP 关闭')))
+			];
+			if (failover) {
+				badges.push(E('span', { 'class': 'sr-badge sr-badge-amber' }, _('主备故障转移')));
+			}
+			dom.content(summaryRowHost, badges);
+		};
+
+		var origSave = m.save;
+		m.save = function() {
+			return Promise.resolve(origSave.apply(this, arguments)).then(function(res) {
+				renderSummary();
+				return res;
+			});
+		};
+		var origReset = m.reset;
+		m.reset = function() {
+			return Promise.resolve(origReset.apply(this, arguments)).then(function(res) {
+				renderSummary();
+				return res;
+			});
+		};
+
+		return m.render().then(function(el) {
+			el.classList.add('sr-page');
+
+			renderSummary();
 			var summaryCard = E('div', { 'class': 'sr-card' }, [
-				E('div', { 'class': 'sr-row' }, [
-					E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' }, [
-						E('span', { 'class': 'sr-badge ' + (enabled ? 'sr-badge-green' : 'sr-badge-neutral') },
-							enabled ? _('总开关：已开启') : _('总开关：已关闭')),
-						E('span', { 'class': 'sr-badge sr-badge-blue' }, proxyMode),
-						E('span', { 'class': 'sr-badge sr-badge-blue' },
-							naiveRpc.modeShortLabels[routingMode] || routingMode),
-						E('span', { 'class': 'sr-badge sr-badge-neutral' },
-							'DNS: ' + (dnsMode === 'fakeip' ? 'FakeIP' : 'Real-IP')),
-						E('span', { 'class': 'sr-badge ' + (udpEnabled ? 'sr-badge-green' : 'sr-badge-neutral') },
-							udpEnabled ? ('UoT v' + uotVer) : _('UDP 关闭')),
-						failover ? E('span', { 'class': 'sr-badge sr-badge-amber' }, _('主备故障转移')) : ''
-					])
-				])
+				E('div', { 'class': 'sr-row' }, [summaryRowHost])
 			]);
 
 			var backupBar = E('div', { 'class': 'sr-card' }, [
@@ -203,7 +235,7 @@ return view.extend({
 									document.body.removeChild(a);
 									setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', _('导出配置备份失败：') + naiveRpc.errorMessage(err)), 'error');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('导出配置备份失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('导出 UCI 配置备份')),
@@ -238,14 +270,14 @@ return view.extend({
 													return naiveRpc.backupImport(val).then(function(r) {
 														ui.hideModal();
 														if (r && r.ok) {
-															ui.addNotification(null, E('p', _('配置恢复成功！')), 'info');
+															ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('配置恢复成功！'))), 'info');
 															window.location.reload();
 														} else {
-															ui.addNotification(null, E('p', _('配置恢复失败：') + ((r && r.error) || _('格式无效'))), 'error');
+															ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('配置恢复失败：') + ((r && r.error) || _('格式无效')))), 'error');
 														}
 													}).catch(function(err) {
 														ui.hideModal();
-														ui.addNotification(null, E('p', _('配置恢复失败：') + naiveRpc.errorMessage(err)), 'error');
+														ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('配置恢复失败：') + naiveRpc.errorMessage(err))), 'error');
 													});
 												})
 											}, _('恢复并保存'))

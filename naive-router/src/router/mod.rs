@@ -39,6 +39,7 @@ pub struct RuleEngine {
     pub block_quic_udp443: bool,
     pub lan_default: LanAclDefault,
     lan_devices: HashMap<IpAddr, LanDevicePolicy>,
+    lan_cidrs: Vec<(IpRadixSet, LanDevicePolicy)>,
 
     server_ips: IpRadixSet,
     server_domains: DomainMatcher,
@@ -66,6 +67,7 @@ impl RuleEngine {
             block_quic_udp443: cfg.block_quic_udp443,
             lan_default: cfg.lan_acl.default_policy,
             lan_devices: HashMap::new(),
+            lan_cidrs: Vec::new(),
             server_ips: IpRadixSet::new(),
             server_domains: DomainMatcher::new(),
             block_domains: DomainMatcher::new(),
@@ -88,10 +90,19 @@ impl RuleEngine {
             engine.server_domains.add_exact(dom);
         }
 
-        // 2. LAN ACL devices
+        // 2. LAN ACL devices (supports both exact IP and CIDR subnets)
+        let mut lan_cidr_count = 0usize;
         for entry in &cfg.lan_acl.rules {
-            if let Ok(ip) = entry.ip.trim().parse::<IpAddr>() {
+            let raw = entry.ip.trim();
+            if let Ok(ip) = raw.parse::<IpAddr>() {
                 engine.lan_devices.insert(normalize_ip(ip), entry.policy);
+            } else if raw.contains('/') {
+                let mut set = IpRadixSet::new();
+                if set.insert_cidr_str(raw) {
+                    set.compact();
+                    engine.lan_cidrs.push((set, entry.policy));
+                    lan_cidr_count += 1;
+                }
             }
         }
 
@@ -170,7 +181,7 @@ impl RuleEngine {
             proxy_ips: engine.proxy_ips.len(),
             block_domains: engine.block_domains.len(),
             block_ips: engine.block_ips.len(),
-            lan_acl_entries: engine.lan_devices.len(),
+            lan_acl_entries: engine.lan_devices.len() + lan_cidr_count,
         };
 
         crate::release_unused_memory_to_os();
@@ -183,10 +194,16 @@ impl RuleEngine {
 
     /// Decide DNS routing for a domain query (before IP is known).
     pub fn decide_dns(&self, domain: &str) -> Action {
+        self.decide_dns_with_block(domain, true)
+    }
+
+    /// Decide DNS routing with configurable blocklist enforcement (`allow_block = false`
+    /// respects `dns.adblock_enabled = false` while preserving direct/proxy split-DNS).
+    pub fn decide_dns_with_block(&self, domain: &str, allow_block: bool) -> Action {
         if self.server_domains.matches(domain) {
             return Action::Direct;
         }
-        if self.block_domains.matches(domain) {
+        if allow_block && self.block_domains.matches(domain) {
             return Action::Block;
         }
         if self.direct_domains.matches(domain) {
@@ -284,7 +301,7 @@ impl RuleEngine {
         }
 
         // 5. LAN Device ACL Direct / WhitelistOnly bypass (takes precedence over proxy blacklists!)
-        let lan_policy = src_ip.map(|sip| self.lan_devices.get(&normalize_ip(sip)).copied());
+        let lan_policy = src_ip.map(|sip| self.lookup_lan_policy(sip));
         match lan_policy {
             Some(Some(LanDevicePolicy::Direct)) => return Action::Direct,
             Some(None) if self.lan_default == LanAclDefault::WhitelistOnly => return Action::Direct,
@@ -329,6 +346,19 @@ impl RuleEngine {
             return Action::Block;
         }
         final_action
+    }
+
+    fn lookup_lan_policy(&self, src_ip: IpAddr) -> Option<LanDevicePolicy> {
+        let norm = normalize_ip(src_ip);
+        if let Some(&policy) = self.lan_devices.get(&norm) {
+            return Some(policy);
+        }
+        for (cidr, policy) in &self.lan_cidrs {
+            if cidr.contains(norm) {
+                return Some(*policy);
+            }
+        }
+        None
     }
 
     fn decide_by_mode(

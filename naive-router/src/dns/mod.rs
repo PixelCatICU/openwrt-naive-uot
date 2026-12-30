@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use wire::{
     build_empty_noerror, build_ip_response, build_nxdomain, build_query, extract_answer_ips,
-    extract_min_ttl, parse_question, QTYPE_A, QTYPE_AAAA,
+    extract_min_ttl, parse_question, QCLASS_IN, QTYPE_A, QTYPE_AAAA, QTYPE_HTTPS, QTYPE_SVCB,
 };
 
 struct CachedReply {
@@ -86,26 +86,44 @@ impl SplitDnsService {
     }
 
     /// Resolve a domain remotely via `naive` TCP DNS (used to prevent leaking FakeIP into UoT UDP).
+    /// Consults and populates `resp_cache` so repeated UDP packets to the same FakeIP never trigger
+    /// a remote TCP SOCKS5 dial per datagram.
     pub async fn resolve_remote_ip(&self, domain: &str, prefer_v6: bool) -> Option<IpAddr> {
+        let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
         let qtype = if prefer_v6 { QTYPE_AAAA } else { QTYPE_A };
-        let req = build_query(self.alloc_txid(), domain, qtype);
-        if let Ok(resp) = self.query_remote_tcp(&req).await {
-            for ip in extract_answer_ips(&resp) {
+        if let Some(ip) = self.resolve_remote_ip_qtype(&norm, qtype).await {
+            return Some(ip);
+        }
+        if prefer_v6 {
+            return self.resolve_remote_ip_qtype(&norm, QTYPE_A).await;
+        }
+        None
+    }
+
+    async fn resolve_remote_ip_qtype(&self, norm_domain: &str, qtype: u16) -> Option<IpAddr> {
+        let cache_key = (norm_domain.to_string(), qtype, QCLASS_IN);
+        if let Some(cached) = self.get_cached(&cache_key) {
+            for ip in extract_answer_ips(&cached) {
+                let ip = crate::socks5::normalize_ip(ip);
                 if !is_private_or_reserved(ip) && !self.is_blocked_fakeip_leak(ip) {
-                    self.realip_cache.insert(ip, domain);
+                    self.realip_cache.insert(ip, norm_domain);
                     return Some(ip);
                 }
             }
+            return None;
         }
-        if prefer_v6 {
-            let req4 = build_query(self.alloc_txid(), domain, QTYPE_A);
-            if let Ok(resp4) = self.query_remote_tcp(&req4).await {
-                for ip in extract_answer_ips(&resp4) {
-                    if !is_private_or_reserved(ip) && !self.is_blocked_fakeip_leak(ip) {
-                        self.realip_cache.insert(ip, domain);
-                        return Some(ip);
-                    }
-                }
+
+        let req = build_query(self.alloc_txid(), norm_domain, qtype);
+        let resp = self.query_remote_tcp(&req).await.ok()?;
+        self.cache_if_cacheable(cache_key, &resp);
+        for ip in extract_answer_ips(&resp) {
+            let ip = crate::socks5::normalize_ip(ip);
+            if !is_private_or_reserved(ip) && !self.is_blocked_fakeip_leak(ip) {
+                self.realip_cache.insert(ip, norm_domain);
+                return Some(ip);
             }
         }
         None
@@ -196,21 +214,29 @@ impl SplitDnsService {
 
         let action = {
             let engine = self.rules.read().unwrap();
-            engine.decide_dns(&q.name)
+            engine.decide_dns_with_block(&q.name, self.cfg.adblock_enabled)
         };
 
         // 1. AdBlock / Blocklist -> NXDOMAIN
-        if action == Action::Block && self.cfg.adblock_enabled {
+        if action == Action::Block {
             return Ok(build_nxdomain(req, &q));
         }
 
         // 2. Filter AAAA for proxied domains if user enabled anti-IPv6-blackhole
-        if action == Action::Proxy && self.cfg.filter_proxy_aaaa && q.qtype == QTYPE_AAAA {
+        if action == Action::Proxy
+            && self.cfg.filter_proxy_aaaa
+            && q.qclass == QCLASS_IN
+            && q.qtype == QTYPE_AAAA
+        {
             return Ok(build_empty_noerror(req, &q));
         }
 
-        // 3. FakeIP mode for proxied A / AAAA queries
-        if action == Action::Proxy && self.cfg.mode == DnsMode::Fakeip {
+        // 3. FakeIP mode for proxied A / AAAA queries (and suppress SVCB/HTTPS real-IP hints)
+        if action == Action::Proxy
+            && self.cfg.mode == DnsMode::Fakeip
+            && q.qclass == QCLASS_IN
+            && !q.name.is_empty()
+        {
             if q.qtype == QTYPE_A {
                 let ip = self.fakeip.allocate_v4(&q.name);
                 return Ok(build_ip_response(req, &q, IpAddr::V4(ip), 1));
@@ -219,12 +245,20 @@ impl SplitDnsService {
                 let ip = self.fakeip.allocate_v6(&q.name);
                 return Ok(build_ip_response(req, &q, IpAddr::V6(ip), 1));
             }
+            if q.qtype == QTYPE_HTTPS || q.qtype == QTYPE_SVCB {
+                return Ok(build_empty_noerror(req, &q));
+            }
         }
 
         // 4. Response cache check
         let cache_key = (q.name.clone(), q.qtype, q.qclass);
         if let Some(mut cached) = self.get_cached(&cache_key) {
             if cached.len() >= 2 {
+                for ip in extract_answer_ips(&cached) {
+                    if !self.is_blocked_fakeip_leak(ip) {
+                        self.realip_cache.insert(ip, &q.name);
+                    }
+                }
                 cached[0] = req[0];
                 cached[1] = req[1];
                 return Ok(cached);
@@ -245,17 +279,21 @@ impl SplitDnsService {
             }
         }
 
+        self.cache_if_cacheable(cache_key, &resp);
+        Ok(resp)
+    }
+
+    fn cache_if_cacheable(&self, cache_key: CacheKey, resp: &[u8]) {
         // Only cache non-truncated NOERROR (0) and NXDOMAIN (3) responses — never cache SERVFAIL/REFUSED
         if resp.len() >= 12 && (resp[2] & 0x80) != 0 && (resp[2] & 0x02) == 0 {
             let rcode = resp[3] & 0x0f;
             if rcode == 0 {
-                let ttl = extract_min_ttl(&resp).unwrap_or(120).clamp(10, 300) as u64;
-                self.put_cached(cache_key, resp.clone(), Duration::from_secs(ttl));
+                let ttl = extract_min_ttl(resp).unwrap_or(120).clamp(10, 300) as u64;
+                self.put_cached(cache_key, resp.to_vec(), Duration::from_secs(ttl));
             } else if rcode == 3 {
-                self.put_cached(cache_key, resp.clone(), Duration::from_secs(30));
+                self.put_cached(cache_key, resp.to_vec(), Duration::from_secs(30));
             }
         }
-        Ok(resp)
     }
 
     fn get_cached(&self, key: &CacheKey) -> Option<Vec<u8>> {
@@ -319,15 +357,26 @@ impl SplitDnsService {
         }
 
         let mut last_err = io::Error::other("all CN DNS queries failed");
+        let mut fallback_resp: Option<Vec<u8>> = None;
         while let Some(res) = set.join_next().await {
             match res {
                 Ok(Ok(resp)) => {
-                    set.abort_all();
-                    return Ok(resp);
+                    let rcode = resp.get(3).map(|b| b & 0x0f).unwrap_or(2);
+                    if rcode == 0 || rcode == 3 {
+                        set.abort_all();
+                        return Ok(resp);
+                    }
+                    // Keep SERVFAIL/REFUSED only as a fallback if all healthy servers fail
+                    if fallback_resp.is_none() {
+                        fallback_resp = Some(resp);
+                    }
                 }
                 Ok(Err(e)) => last_err = e,
                 Err(e) => last_err = io::Error::other(e.to_string()),
             }
+        }
+        if let Some(resp) = fallback_resp {
+            return Ok(resp);
         }
         Err(last_err)
     }
@@ -338,15 +387,27 @@ impl SplitDnsService {
         }
         let proxy_addr = (self.upstream_socks)();
         let mut last_err = io::Error::other("no remote DNS server configured");
+        let mut fallback_resp: Option<Vec<u8>> = None;
         for srv in &self.cfg.remote_servers {
             let Ok(addr) = normalize_dns_addr(srv) else {
                 continue;
             };
             let target = TargetAddr::Ip(addr);
             match query_dns_over_socks5_tcp(&proxy_addr, &target, req).await {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    let rcode = resp.get(3).map(|b| b & 0x0f).unwrap_or(2);
+                    if rcode == 0 || rcode == 3 {
+                        return Ok(resp);
+                    }
+                    if fallback_resp.is_none() {
+                        fallback_resp = Some(resp);
+                    }
+                }
                 Err(e) => last_err = e,
             }
+        }
+        if let Some(resp) = fallback_resp {
+            return Ok(resp);
         }
         Err(last_err)
     }

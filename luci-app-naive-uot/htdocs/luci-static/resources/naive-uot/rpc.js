@@ -174,6 +174,10 @@ return baseclass.extend({
 		return err.message || String(err);
 	},
 
+	textNode: function(str) {
+		return document.createTextNode(str == null ? '' : String(str));
+	},
+
 	modeOrder: [
 		'bypass-cn',
 		'proxy-foreign',

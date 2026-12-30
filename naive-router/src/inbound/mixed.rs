@@ -226,6 +226,13 @@ async fn handle_socks5_inbound(
         }
     };
 
+    if target.port() == 0 {
+        let _ = stream
+            .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Ok(());
+    }
+
     // Success reply
     tokio::time::timeout_at(
         deadline,
@@ -295,20 +302,43 @@ async fn handle_http_inbound(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let Ok((host, port)) = parse_host_port(uri, 443) else {
-            let _ = stream
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-                .await;
+            let _ = tokio::time::timeout_at(
+                deadline,
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
             return Ok(());
         };
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
+        tokio::time::timeout_at(
+            deadline,
+            stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP CONNECT write timeout"))??;
         let target = make_target(host, port);
         return relay_tcp(ctx, Some(src_ip), target, stream, body_tail.to_vec()).await;
     }
 
     // Plain HTTP proxy request: handle both absolute-form (`GET http://host[:port]/path HTTP/1.1`)
     // and origin-form (`GET /path HTTP/1.1` with `Host:` header).
+    let (target_authority, origin_uri) = if let Some(rest) = strip_http_scheme(uri) {
+        let without_frag = rest.split('#').next().unwrap_or(rest);
+        let (authority, path) = match without_frag.find(['/', '?']) {
+            Some(idx) => {
+                let (a, p) = without_frag.split_at(idx);
+                if p.starts_with('?') {
+                    (a, format!("/{p}"))
+                } else {
+                    (a, p.to_string())
+                }
+            }
+            None => (without_frag, "/".to_string()),
+        };
+        (Some(authority.to_string()), path)
+    } else {
+        (None, uri.to_string())
+    };
+
     let mut host_hdr: Option<String> = None;
     let mut kept_headers = Vec::new();
     for line in lines {
@@ -324,49 +354,40 @@ async fn handle_http_inbound(
             }
             if kt.eq_ignore_ascii_case("host") {
                 host_hdr = Some(v.trim().to_string());
+                if target_authority.is_some() {
+                    // Rewrite Host header below so it always matches the absolute-URI authority (RFC 9110 §7.2)
+                    continue;
+                }
             }
             kept_headers.push(line);
         }
     }
 
-    let (target_authority, origin_uri) = if let Some(rest) = strip_http_scheme(uri) {
-        let (authority, path) = match rest.find(['/', '?']) {
-            Some(idx) => {
-                let (a, p) = rest.split_at(idx);
-                if p.starts_with('?') {
-                    (a, format!("/{p}"))
-                } else {
-                    (a, p.to_string())
-                }
-            }
-            None => (rest, "/".to_string()),
-        };
-        (Some(authority.to_string()), path)
-    } else {
-        (None, uri.to_string())
-    };
-
     let raw_host = match target_authority.as_deref().or(host_hdr.as_deref()) {
         Some(h) if !h.is_empty() => h,
         _ => {
-            let _ = stream
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-                .await;
+            let _ = tokio::time::timeout_at(
+                deadline,
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
             return Ok(());
         }
     };
 
     let Ok((host, port)) = parse_host_port(raw_host, 80) else {
-        let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-            .await;
+        let _ = tokio::time::timeout_at(
+            deadline,
+            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
         return Ok(());
     };
 
     // Rebuild origin-form HTTP request header while preserving binary body bytes untouched
     let mut rewritten = Vec::with_capacity(buf.len());
     rewritten.extend_from_slice(format!("{method} {origin_uri} {version}\r\n").as_bytes());
-    if host_hdr.is_none() {
+    if target_authority.is_some() || host_hdr.is_none() {
         let host_fmt = if host.contains(':') {
             format!("[{host}]")
         } else {
@@ -405,6 +426,15 @@ fn make_target(host: String, port: u16) -> TargetAddr {
     }
 }
 
+fn is_valid_host_chars(host: &str) -> bool {
+    !host.is_empty()
+        && !host.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
+        })
+}
+
 fn parse_host_port(raw: &str, default_port: u16) -> io::Result<(String, u16)> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -414,8 +444,8 @@ fn parse_host_port(raw: &str, default_port: u16) -> io::Result<(String, u16)> {
         let Some((h, after)) = rest.split_once(']') else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unclosed IPv6 bracket"));
         };
-        if h.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty IPv6 host"));
+        if !is_valid_host_chars(h) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv6 host"));
         }
         let port = if after.is_empty() {
             default_port
@@ -433,7 +463,7 @@ fn parse_host_port(raw: &str, default_port: u16) -> io::Result<(String, u16)> {
         return Ok((h.to_string(), port));
     }
     if let Some((h, p)) = raw.rsplit_once(':') {
-        if h.is_empty() || h.contains(':') {
+        if !is_valid_host_chars(h) || h.contains(':') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid host:port"));
         }
         let port = p
@@ -443,6 +473,9 @@ fn parse_host_port(raw: &str, default_port: u16) -> io::Result<(String, u16)> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "port 0"));
         }
         return Ok((h.to_string(), port));
+    }
+    if !is_valid_host_chars(raw) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid host"));
     }
     Ok((raw.to_string(), default_port))
 }

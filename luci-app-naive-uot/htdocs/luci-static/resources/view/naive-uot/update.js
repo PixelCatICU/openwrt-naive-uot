@@ -22,33 +22,46 @@ return view.extend({
 
 		var st = results[1] || {};
 		var initLog = (results[2] && results[2].log) || '';
+		var lastNaiveVer = st.naive_version || '';
+		var lastRouterVer = st.router_version || '';
+		var triggerTimer = null;
+
+		var isValidVersion = function(ver) {
+			return !!(ver && ver !== 'not installed' && ver !== 'invalid binary');
+		};
 
 		var vNaiveBadge = E('span', {
 			'class': 'sr-badge ' + (st.naive_exists ? 'sr-badge-green' : 'sr-badge-red')
-		}, st.naive_version || _('未安装'));
+		}, naiveRpc.textNode(st.naive_version || _('未安装')));
 		var vRouterBadge = E('span', {
-			'class': 'sr-badge sr-badge-blue'
-		}, st.router_version || _('未安装'));
+			'class': 'sr-badge ' + (isValidVersion(st.router_version) ? 'sr-badge-blue' : 'sr-badge-red')
+		}, naiveRpc.textNode(st.router_version || _('未安装')));
 		var vPkgBadge = E('span', {
 			'class': 'sr-badge sr-badge-neutral'
-		}, _('v1.2.4 · 点击“检查最新版本”获取远端版本'));
+		}, _('v1.2.5 · 点击“检查最新版本”获取远端版本'));
 
 		var logPre = E('pre', {
 			'class': 'sr-log-box'
-		}, initLog || _('暂无更新日志'));
+		});
+		logPre.textContent = initLog || _('暂无更新日志');
 
-		var lastLogText = initLog;
+		var lastLogText = logPre.textContent;
 		var everConnected = false;
 		var fetchUpdateLog = function() {
 			if (logPre.isConnected) {
 				everConnected = true;
 			} else if (everConnected) {
+				if (triggerTimer) {
+					window.clearTimeout(triggerTimer);
+					triggerTimer = null;
+				}
 				poll.remove(fetchUpdateLog);
 				return;
 			} else {
 				return;
 			}
 			return naiveRpc.logs('update').then(function(res) {
+				if (!logPre.isConnected) return;
 				if (res && typeof res.log === 'string') {
 					var next = res.log || _('暂无更新日志');
 					if (next !== lastLogText) {
@@ -57,6 +70,21 @@ return view.extend({
 						logPre.textContent = next;
 						if (nearBottom) {
 							logPre.scrollTop = logPre.scrollHeight;
+						}
+						if (/SUCCESS:/i.test(next)) {
+							naiveRpc.status().then(function(newSt) {
+								if (!logPre.isConnected || !newSt) return;
+								if ((newSt.naive_version || '') !== lastNaiveVer) {
+									lastNaiveVer = newSt.naive_version || '';
+									vNaiveBadge.className = 'sr-badge ' + (newSt.naive_exists ? 'sr-badge-green' : 'sr-badge-red');
+									vNaiveBadge.textContent = newSt.naive_version || _('未安装');
+								}
+								if ((newSt.router_version || '') !== lastRouterVer) {
+									lastRouterVer = newSt.router_version || '';
+									vRouterBadge.className = 'sr-badge ' + (isValidVersion(newSt.router_version) ? 'sr-badge-blue' : 'sr-badge-red');
+									vRouterBadge.textContent = newSt.router_version || _('未安装');
+								}
+							}).catch(function() {});
 						}
 					}
 				}
@@ -107,6 +135,9 @@ return view.extend({
 		o.default = '0 4 * * *';
 		o.description = _('例如 "0 4 * * *" 表示每天凌晨 4:00；"0 4 * * 1" 表示每周一凌晨 4:00。');
 		o.validate = function(section_id, value) {
+			if (/[\r\n]/.test(value || '')) {
+				return _('Cron 表达式不能包含换行符');
+			}
 			var parts = (value || '').trim().split(/\s+/);
 			if (parts.length !== 5) {
 				return _('Cron 表达式必须包含 5 个字段（分 时 日 月 周）');
@@ -125,13 +156,17 @@ return view.extend({
 			var triggerUpdate = function(target, okMsg) {
 				return naiveRpc.update(target, '').then(function(r) {
 					if (r && r.ok === false) {
-						ui.addNotification(null, E('p', _('启动更新失败：') + (r.error || '')), 'warning');
+						ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('启动更新失败：') + (r.error || ''))), 'warning');
 						return;
 					}
-					ui.addNotification(null, E('p', okMsg), 'info');
-					setTimeout(fetchUpdateLog, 500);
+					ui.addNotification(null, E('p', {}, naiveRpc.textNode(okMsg)), 'info');
+					if (triggerTimer) window.clearTimeout(triggerTimer);
+					triggerTimer = window.setTimeout(function() {
+						triggerTimer = null;
+						fetchUpdateLog();
+					}, 500);
 				}).catch(function(err) {
-					ui.addNotification(null, E('p', _('启动更新失败：') + naiveRpc.errorMessage(err)), 'error');
+					ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('启动更新失败：') + naiveRpc.errorMessage(err))), 'error');
 				});
 			};
 
@@ -142,19 +177,22 @@ return view.extend({
 						'type': 'button',
 						'class': 'sr-btn sr-btn-ghost sr-btn-sm',
 						'click': ui.createHandlerFn(self, function() {
-							ui.addNotification(null, E('p', _('正在检查 GitHub 最新版本...')), 'info');
+							ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('正在检查 GitHub 最新版本...'))), 'info');
 							return naiveRpc.update('check', '').then(function(v) {
 								if (!v || v.ok === false) {
-									ui.addNotification(null, E('p', _('版本检查失败：') + ((v && v.error) || '')), 'warning');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('版本检查失败：') + ((v && v.error) || ''))), 'warning');
 									return;
 								}
-								vNaiveBadge.className = 'sr-badge sr-badge-green';
+								lastNaiveVer = v.naive_local || '';
+								lastRouterVer = v.router_local || '';
+								vNaiveBadge.className = 'sr-badge ' + (isValidVersion(v.naive_local) ? 'sr-badge-green' : 'sr-badge-red');
 								vNaiveBadge.textContent = (v.naive_local || '-') + '  →  ' + _('最新: ') + (v.naive_latest || 'unknown');
+								vRouterBadge.className = 'sr-badge ' + (isValidVersion(v.router_local) ? 'sr-badge-blue' : 'sr-badge-red');
 								vRouterBadge.textContent = v.router_local || '-';
 								vPkgBadge.className = 'sr-badge sr-badge-blue';
-								vPkgBadge.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.2.4') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
+								vPkgBadge.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.2.5') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
 							}).catch(function(err) {
-								ui.addNotification(null, E('p', _('版本检查失败：') + naiveRpc.errorMessage(err)), 'error');
+								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('版本检查失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('检查最新版本'))

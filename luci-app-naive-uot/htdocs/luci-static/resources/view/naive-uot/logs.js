@@ -21,13 +21,15 @@ return view.extend({
 		var pollFn;
 		var pre = E('pre', {
 			'class': 'sr-log-box sr-log-tall'
-		}, (initial && initial.log) || _('暂无日志'));
+		});
+		pre.textContent = (initial && initial.log) || _('暂无日志');
+		var lastLogText = pre.textContent;
 
 		var updateTabStyles = function() {
 			Object.keys(tabBtns).forEach(function(k) {
 				var active = (k === currentSrc);
 				tabBtns[k].className = 'sr-seg-btn' + (active ? ' is-active' : '');
-				tabBtns[k].setAttribute('aria-pressed', active ? 'true' : 'false');
+				tabBtns[k].setAttribute('aria-selected', active ? 'true' : 'false');
 			});
 		};
 
@@ -43,15 +45,28 @@ return view.extend({
 			}
 			var reqSrc = currentSrc;
 			return naiveRpc.logs(reqSrc).then(function(res) {
-				if (reqSrc !== currentSrc) return;
+				if (!pre.isConnected || reqSrc !== currentSrc) return;
 				if (res && typeof res.log === 'string') {
-					var nearBottom = forceScroll || (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 40;
-					pre.textContent = res.log || _('暂无日志');
-					if (nearBottom) {
+					var next = res.log || _('暂无日志');
+					if (next !== lastLogText) {
+						var nearBottom = forceScroll || (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 40;
+						lastLogText = next;
+						pre.textContent = next;
+						if (nearBottom) {
+							pre.scrollTop = pre.scrollHeight;
+						}
+					} else if (forceScroll) {
 						pre.scrollTop = pre.scrollHeight;
 					}
 				}
-			}).catch(function() {});
+			}).catch(function(err) {
+				if (!pre.isConnected || reqSrc !== currentSrc) return;
+				if (forceScroll) {
+					var msg = _('加载日志失败：') + naiveRpc.errorMessage(err);
+					lastLogText = msg;
+					pre.textContent = msg;
+				}
+			});
 		};
 
 		pollFn = function() {
@@ -63,10 +78,17 @@ return view.extend({
 			var active = (src === currentSrc);
 			var btn = E('button', {
 				'type': 'button',
+				'role': 'tab',
 				'class': 'sr-seg-btn' + (active ? ' is-active' : ''),
-				'aria-pressed': active ? 'true' : 'false',
+				'aria-selected': active ? 'true' : 'false',
 				'click': function() {
+					if (currentSrc === src) {
+						fetchLog(true);
+						return;
+					}
 					currentSrc = src;
+					lastLogText = null;
+					pre.textContent = _('加载中...');
 					updateTabStyles();
 					fetchLog(true);
 				}
@@ -97,13 +119,14 @@ return view.extend({
 							'click': ui.createHandlerFn(self, function() {
 								return naiveRpc.clearLogs().then(function(r) {
 									if (r && r.ok === false) {
-										ui.addNotification(null, E('p', _('清空日志失败：') + (r.error || '')), 'warning');
+										ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('清空日志失败：') + (r.error || ''))), 'warning');
 										return;
 									}
-									ui.addNotification(null, E('p', _('日志文件已清空。')), 'info');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('日志文件已清空。'))), 'info');
+									lastLogText = null;
 									return fetchLog(true);
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', _('清空日志失败：') + naiveRpc.errorMessage(err)), 'error');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('清空日志失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('清空日志'))

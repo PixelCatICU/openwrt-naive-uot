@@ -128,6 +128,7 @@ is_ipv6_literal() {
 		s = $0
 		if (s ~ /^\[.*\]$/) s = substr(s, 2, length(s) - 2)
 		if (s !~ /^[0-9a-fA-F:]+$/) exit 1
+		if (s == ":" || s ~ /^:[^:]/ || s ~ /[^:]:$/) exit 1
 		if (index(s, ":::") > 0) exit 1
 		tmp = s
 		dc = gsub(/::/, "::", tmp)
@@ -148,6 +149,28 @@ is_ipv6_literal() {
 	END { exit ok ? 0 : 1 }'
 }
 
+is_ipv4_cidr() {
+	val="$1"
+	addr="${val%%/*}"
+	[ "$addr" != "$val" ] || return 1
+	prefix="${val#*/}"
+	case "$prefix" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	is_ipv4_literal "$addr" && [ "$prefix" -ge 1 ] && [ "$prefix" -le 32 ]
+}
+
+is_ipv6_cidr() {
+	val="$1"
+	addr="${val%%/*}"
+	[ "$addr" != "$val" ] || return 1
+	prefix="${val#*/}"
+	case "$prefix" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	is_ipv6_literal "$addr" && [ "$prefix" -ge 1 ] && [ "$prefix" -le 128 ]
+}
+
 is_ip_or_cidr() {
 	val="$1"
 	addr="${val%%/*}"
@@ -157,15 +180,20 @@ is_ip_or_cidr() {
 			''|*[!0-9]*) return 1 ;;
 		esac
 		if is_ipv4_literal "$addr"; then
-			[ "$prefix" -le 32 ]
+			[ "$prefix" -ge 1 ] && [ "$prefix" -le 32 ]
 			return $?
 		elif is_ipv6_literal "$addr"; then
-			[ "$prefix" -le 128 ]
+			[ "$prefix" -ge 1 ] && [ "$prefix" -le 128 ]
 			return $?
 		fi
 		return 1
 	fi
 	is_ipv4_literal "$addr" || is_ipv6_literal "$addr"
+}
+
+sort_unique_inplace() {
+	f="$1"
+	sort -u "$f" > "${f}.tmp" && mv -f "${f}.tmp" "$f"
 }
 
 parse_nslookup_ips() {
@@ -179,9 +207,28 @@ parse_nslookup_ips() {
 		ip = tok[1]
 		sub(/#[0-9]+$/, "", ip)
 		if (ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
-			print ip
-		} else if (ip ~ /^[0-9a-fA-F:]+:[0-9a-fA-F:]*$/ && index(ip, ":::") == 0) {
-			print ip
+			split(ip, o, ".")
+			if (o[1]+0 <= 255 && o[2]+0 <= 255 && o[3]+0 <= 255 && o[4]+0 <= 255) {
+				printf "%d.%d.%d.%d\n", o[1]+0, o[2]+0, o[3]+0, o[4]+0
+			}
+		} else if (ip ~ /^[0-9a-fA-F:]+$/ && ip != ":" && ip !~ /^:[^:]/ && ip !~ /[^:]:$/ && index(ip, ":::") == 0) {
+			tmp = ip
+			dc = gsub(/::/, "::", tmp)
+			if (dc <= 1) {
+				n = split(ip, g, ":")
+				if (n >= 3) {
+					nonempty = 0; bad = 0
+					for (i = 1; i <= n; i++) {
+						if (g[i] != "") {
+							if (length(g[i]) > 4) { bad = 1; break }
+							nonempty++
+						}
+					}
+					if (!bad && ((dc == 0 && nonempty == 8) || (dc == 1 && nonempty <= 7))) {
+						print ip
+					}
+				}
+			}
 		}
 	}'
 }
@@ -189,12 +236,10 @@ parse_nslookup_ips() {
 resolve_host_ips() {
 	host="$(strip_brackets "$1")"
 	static_ip="$(strip_brackets "$2")"
-	dns_srv="${3:-223.5.5.5}"
+	dns_list="${3:-223.5.5.5}"
 
-	if [ -n "$static_ip" ]; then
-		if is_ipv4_literal "$static_ip" || is_ipv6_literal "$static_ip"; then
-			printf '%s\n' "$static_ip"
-		fi
+	if [ -n "$static_ip" ] && { is_ipv4_literal "$static_ip" || is_ipv6_literal "$static_ip"; }; then
+		printf '%s\n' "$static_ip"
 		return 0
 	fi
 
@@ -204,10 +249,12 @@ resolve_host_ips() {
 	fi
 
 	if command -v nslookup >/dev/null 2>&1; then
-		ips="$(nslookup "$host" "$dns_srv" 2>/dev/null | parse_nslookup_ips | head -n 8 || true)"
-		if [ -z "$ips" ] && [ "$dns_srv" != "223.5.5.5" ]; then
-			ips="$(nslookup "$host" 223.5.5.5 2>/dev/null | parse_nslookup_ips | head -n 8 || true)"
-		fi
+		ips=""
+		for ds in $dns_list 223.5.5.5 119.29.29.29; do
+			is_ipv4_literal "$ds" || continue
+			ips="$(nslookup "$host" "$ds" 2>/dev/null | parse_nslookup_ips | head -n 8 || true)"
+			[ -n "$ips" ] && break
+		done
 		[ -n "$ips" ] && printf '%s\n' "$ips"
 	fi
 	return 0
@@ -234,9 +281,16 @@ build_proxy_uri() {
 
 	clean_srv="$(strip_brackets "$server")"
 	case "$clean_srv" in
-		*:*) host_fmt="[${clean_srv}]" ;;
-		*)   host_fmt="${clean_srv}" ;;
+		''|*/*|*\?*|*\#*|*@*) return 1 ;;
 	esac
+	if is_ipv6_literal "$clean_srv"; then
+		host_fmt="[${clean_srv}]"
+	else
+		case "$clean_srv" in
+			*:*) return 1 ;;
+		esac
+		host_fmt="${clean_srv}"
+	fi
 
 	auth=""
 	if [ -n "$user" ] || [ -n "$pass" ]; then
@@ -284,9 +338,13 @@ TUN_NAME="$(uci -q get naive-uot.main.tun_name || echo naive0)"
 case "$TUN_NAME" in
 	''|*[!A-Za-z0-9._-]*) TUN_NAME="naive0" ;;
 esac
+[ "${#TUN_NAME}" -lt 16 ] || TUN_NAME="naive0"
 TUN_MTU="$(san_uint "$(uci -q get naive-uot.main.tun_mtu || echo 1500)" 1500 576 9000)"
-PROBE_HOST="$(uci -q get naive-uot.main.probe_host || echo www.gstatic.com)"
-[ -n "$PROBE_HOST" ] || PROBE_HOST="www.gstatic.com"
+PROBE_HOST="$(uci -q get naive-uot.main.probe_host || true)"
+PROBE_HOST="$(printf '%s' "$PROBE_HOST" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+case "$PROBE_HOST" in
+	''|*[!A-Za-z0-9._:-]*) PROBE_HOST="www.gstatic.com" ;;
+esac
 PROBE_PORT="$(san_uint "$(uci -q get naive-uot.main.probe_port || echo 80)" 80 1 65535)"
 PROBE_INTERVAL="$(san_uint "$(uci -q get naive-uot.main.probe_interval || echo 30)" 30 5 3600)"
 
@@ -304,6 +362,9 @@ PRIMARY_SERVER="$(strip_brackets "$(uci -q get "naive-uot.${ACTIVE_NODE}.server"
 PRIMARY_SERVER="$(printf '%s' "$PRIMARY_SERVER" | tr -d ' \t\r\n')"
 PRIMARY_STATIC_IP="$(strip_brackets "$(uci -q get "naive-uot.${ACTIVE_NODE}.host_resolver_ip" || echo '')")"
 PRIMARY_STATIC_IP="$(printf '%s' "$PRIMARY_STATIC_IP" | tr -d ' \t\r\n')"
+if [ -n "$PRIMARY_STATIC_IP" ] && ! is_ipv4_literal "$PRIMARY_STATIC_IP" && ! is_ipv6_literal "$PRIMARY_STATIC_IP"; then
+	PRIMARY_STATIC_IP=""
+fi
 PRIMARY_CONC="$(san_uint "$(uci -q get "naive-uot.${ACTIVE_NODE}.insecure_concurrency" || echo 1)" 1 1 8)"
 PRIMARY_EXTRA_HDR="$(uci -q get "naive-uot.${ACTIVE_NODE}.extra_headers" || echo '')"
 PRIMARY_NO_PQ="$(uci -q get "naive-uot.${ACTIVE_NODE}.no_post_quantum" || echo 0)"
@@ -326,6 +387,9 @@ if [ "$FAILOVER" = "1" ] && [ -n "$BACKUP_NODE" ] && [ "$BACKUP_NODE" != "$ACTIV
 		BACKUP_SERVER="$(printf '%s' "$BACKUP_SERVER" | tr -d ' \t\r\n')"
 		BACKUP_STATIC_IP="$(strip_brackets "$(uci -q get "naive-uot.${BACKUP_NODE}.host_resolver_ip" || echo '')")"
 		BACKUP_STATIC_IP="$(printf '%s' "$BACKUP_STATIC_IP" | tr -d ' \t\r\n')"
+		if [ -n "$BACKUP_STATIC_IP" ] && ! is_ipv4_literal "$BACKUP_STATIC_IP" && ! is_ipv6_literal "$BACKUP_STATIC_IP"; then
+			BACKUP_STATIC_IP=""
+		fi
 		if [ "$BACKUP_PORT" = "$PRIMARY_PORT" ]; then
 			if [ "$PRIMARY_PORT" -lt 65535 ]; then
 				BACKUP_PORT=$((PRIMARY_PORT + 1))
@@ -345,26 +409,58 @@ case "$DNS_MODE" in
 	*) DNS_MODE="realip" ;;
 esac
 FAKEIP_V4="$(uci -q get naive-uot.dns.fakeip_v4 || echo 198.18.0.0/15)"
-is_ip_or_cidr "$FAKEIP_V4" || FAKEIP_V4="198.18.0.0/15"
+is_ipv4_cidr "$FAKEIP_V4" || FAKEIP_V4="198.18.0.0/15"
 FAKEIP_V6="$(uci -q get naive-uot.dns.fakeip_v6 || echo fc00::/18)"
-is_ip_or_cidr "$FAKEIP_V6" || FAKEIP_V6="fc00::/18"
-CN_DNS="$(uci -q get naive-uot.dns.cn_servers || echo '223.5.5.5:53 119.29.29.29:53')"
-REMOTE_DNS="$(uci -q get naive-uot.dns.remote_servers || echo '1.1.1.1:53 8.8.8.8:53')"
+is_ipv6_cidr "$FAKEIP_V6" || FAKEIP_V6="fc00::/18"
+CN_DNS="$(uci -q get naive-uot.dns.cn_servers || true)"
+[ -n "$(printf '%s' "$CN_DNS" | tr -d ' \t\r\n')" ] || CN_DNS="223.5.5.5:53 119.29.29.29:53"
+REMOTE_DNS="$(uci -q get naive-uot.dns.remote_servers || true)"
+[ -n "$(printf '%s' "$REMOTE_DNS" | tr -d ' \t\r\n')" ] || REMOTE_DNS="1.1.1.1:53 8.8.8.8:53"
 FILTER_AAAA="$(uci -q get naive-uot.dns.filter_proxy_aaaa || echo 0)"
 ADBLOCK_DNS="$(uci -q get naive-uot.dns.adblock_enabled || echo 1)"
 DNS_CACHE="$(san_uint "$(uci -q get naive-uot.dns.cache_size || echo 4096)" 4096 64 65536)"
 
-FIRST_CN_DNS="223.5.5.5"
+CN_DNS_IPS=""
 for item in $CN_DNS; do
 	cand="${item%:*}"
 	cand="$(strip_brackets "$cand")"
 	if is_ipv4_literal "$cand"; then
-		FIRST_CN_DNS="$cand"
-		break
+		CN_DNS_IPS="${CN_DNS_IPS} ${cand}"
 	fi
 done
+[ -n "$(printf '%s' "$CN_DNS_IPS" | tr -d ' \t\r\n')" ] || CN_DNS_IPS="223.5.5.5"
 
 # Resolve server IPs for anti-loop bypass in nftables and naive-router
+if [ "${1:-}" = "--refresh-server-ips" ]; then
+	tmp_ips="${RUN_DIR}/server_ips.txt.refresh.$$"
+	: > "$tmp_ips"
+	partial_fail=0
+	if [ -n "$PRIMARY_SERVER" ]; then
+		p_ips="$(resolve_host_ips "$PRIMARY_SERVER" "$PRIMARY_STATIC_IP" "$CN_DNS_IPS" || true)"
+		if [ -n "$p_ips" ]; then
+			printf '%s\n' "$p_ips" >> "$tmp_ips"
+		else
+			partial_fail=1
+		fi
+	fi
+	if [ "$USE_BACKUP" = "1" ] && [ -n "$BACKUP_SERVER" ]; then
+		b_ips="$(resolve_host_ips "$BACKUP_SERVER" "$BACKUP_STATIC_IP" "$CN_DNS_IPS" || true)"
+		if [ -n "$b_ips" ]; then
+			printf '%s\n' "$b_ips" >> "$tmp_ips"
+		else
+			partial_fail=1
+		fi
+	fi
+	if [ "$partial_fail" = "1" ] && [ -s "${RUN_DIR}/server_ips.txt" ]; then
+		cat "${RUN_DIR}/server_ips.txt" >> "$tmp_ips"
+	fi
+	if [ -s "$tmp_ips" ]; then
+		sort -u "$tmp_ips" > "${RUN_DIR}/server_ips.txt.tmp" && mv -f "${RUN_DIR}/server_ips.txt.tmp" "${RUN_DIR}/server_ips.txt"
+	fi
+	rm -f "$tmp_ips"
+	exit 0
+fi
+
 : > "${RUN_DIR}/server_ips.txt"
 : > "${RUN_DIR}/server_domains.txt"
 
@@ -372,16 +468,16 @@ if [ -n "$PRIMARY_SERVER" ]; then
 	if ! is_ipv4_literal "$PRIMARY_SERVER" && ! is_ipv6_literal "$PRIMARY_SERVER"; then
 		printf '%s\n' "$PRIMARY_SERVER" >> "${RUN_DIR}/server_domains.txt"
 	fi
-	resolve_host_ips "$PRIMARY_SERVER" "$PRIMARY_STATIC_IP" "$FIRST_CN_DNS" >> "${RUN_DIR}/server_ips.txt" || true
+	resolve_host_ips "$PRIMARY_SERVER" "$PRIMARY_STATIC_IP" "$CN_DNS_IPS" >> "${RUN_DIR}/server_ips.txt" || true
 fi
 if [ "$USE_BACKUP" = "1" ] && [ -n "$BACKUP_SERVER" ]; then
 	if ! is_ipv4_literal "$BACKUP_SERVER" && ! is_ipv6_literal "$BACKUP_SERVER"; then
 		printf '%s\n' "$BACKUP_SERVER" >> "${RUN_DIR}/server_domains.txt"
 	fi
-	resolve_host_ips "$BACKUP_SERVER" "$BACKUP_STATIC_IP" "$FIRST_CN_DNS" >> "${RUN_DIR}/server_ips.txt" || true
+	resolve_host_ips "$BACKUP_SERVER" "$BACKUP_STATIC_IP" "$CN_DNS_IPS" >> "${RUN_DIR}/server_ips.txt" || true
 fi
-sort -u "${RUN_DIR}/server_ips.txt" -o "${RUN_DIR}/server_ips.txt"
-sort -u "${RUN_DIR}/server_domains.txt" -o "${RUN_DIR}/server_domains.txt"
+sort_unique_inplace "${RUN_DIR}/server_ips.txt"
+sort_unique_inplace "${RUN_DIR}/server_domains.txt"
 
 # Build host-resolver-rules for naive if static IPs are configured
 HOST_RULES=""
@@ -490,12 +586,9 @@ append_lan_device_ip() {
 		global) printf '%s\n' "$ip_val" >> "${RUN_DIR}/lan_global.txt" ;;
 	esac
 
-	# naive-router LanAclEntry expects a single IpAddr (strip /prefix if present for Rust HashMap)
-	bare_ip="${ip_val%%/*}"
-	if is_ipv4_literal "$bare_ip" || is_ipv6_literal "$bare_ip"; then
-		[ "$LAN_FIRST" = "1" ] && LAN_FIRST=0 || LAN_ACL_JSON="${LAN_ACL_JSON}, "
-		LAN_ACL_JSON="${LAN_ACL_JSON}{\"ip\":\"$(json_escape "$bare_ip")\",\"mac\":\"$(json_escape "$mac_val")\",\"policy\":\"$(json_escape "$pol_val")\",\"remark\":\"$(json_escape "$rem_val")\"}"
-	fi
+	# naive-router LanAclEntry supports both exact IpAddr and CIDR subnets
+	[ "$LAN_FIRST" = "1" ] && LAN_FIRST=0 || LAN_ACL_JSON="${LAN_ACL_JSON}, "
+	LAN_ACL_JSON="${LAN_ACL_JSON}{\"ip\":\"$(json_escape "$ip_val")\",\"mac\":\"$(json_escape "$mac_val")\",\"policy\":\"$(json_escape "$pol_val")\",\"remark\":\"$(json_escape "$rem_val")\"}"
 	return 0
 }
 
@@ -524,8 +617,8 @@ append_lan_device() {
 }
 config_foreach append_lan_device lan_device
 LAN_ACL_JSON="${LAN_ACL_JSON}]"
-sort -u "${RUN_DIR}/lan_direct.txt" -o "${RUN_DIR}/lan_direct.txt"
-sort -u "${RUN_DIR}/lan_global.txt" -o "${RUN_DIR}/lan_global.txt"
+sort_unique_inplace "${RUN_DIR}/lan_direct.txt"
+sort_unique_inplace "${RUN_DIR}/lan_global.txt"
 
 EN_CNLIST="$(uci -q get naive-uot.rules.enable_chinalist || echo 1)"
 EN_CNROUTE="$(uci -q get naive-uot.rules.enable_chnroute || echo 1)"

@@ -53,6 +53,7 @@
 	--sr-radius: 10px;
 
 	font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
+	color-scheme: light;
 	color: var(--sr-text);
 	background: var(--sr-bg);
 	border-radius: 12px;
@@ -71,6 +72,7 @@
 
 @media (prefers-color-scheme: dark) {
 	.sr-page {
+		color-scheme: dark;
 		--sr-bg: #0f0f11;
 		--sr-card: #18181b;
 		--sr-card-alt: #202024;
@@ -118,7 +120,9 @@
 		--sr-input-border: #27272b;
 	}
 
-	[data-darkmode="false"] .sr-page {
+	[data-darkmode="false"] .sr-page,
+	[data-theme="light"] .sr-page {
+		color-scheme: light;
 		--sr-bg: #fdfdfd;
 		--sr-card: #ffffff;
 		--sr-card-alt: #f4f4f4;
@@ -168,7 +172,9 @@
 }
 
 [data-darkmode="true"] .sr-page,
+[data-theme="dark"] .sr-page,
 .dark .sr-page {
+	color-scheme: dark;
 	--sr-bg: #0f0f11;
 	--sr-card: #18181b;
 	--sr-card-alt: #202024;
@@ -1066,6 +1072,11 @@
 	padding: 16px 18px;
 	margin-bottom: 16px;
 	color: var(--sr-text);
+	overflow-x: auto;
+}
+
+.sr-page .cbi-section-node {
+	background: transparent;
 }
 
 .sr-page > .cbi-section > h3,
@@ -1145,7 +1156,12 @@
 
 .sr-page .cbi-section-table .tr,
 .sr-page .table .tr {
+	background: var(--sr-card);
 	border-bottom: 1px solid var(--sr-hairline);
+}
+
+.sr-page .cbi-section-table .tr.cbi-rowstyle-2 {
+	background: var(--sr-card-alt);
 }
 
 .sr-page .cbi-section-table .th,
@@ -1164,6 +1180,48 @@
 	vertical-align: middle;
 }
 
+.sr-page .cbi-button {
+	background: var(--sr-btn-ghost-bg);
+	background-image: none;
+	color: var(--sr-text);
+	border: 1px solid var(--sr-btn-ghost-border);
+	border-radius: 6px;
+	text-shadow: none;
+	box-shadow: var(--sr-btn-ghost-shadow);
+}
+
+.sr-page .cbi-button:hover {
+	background: var(--sr-btn-ghost-hover);
+	border-color: var(--sr-blue);
+	color: var(--sr-blue);
+}
+
+.sr-page .cbi-button-add,
+.sr-page .cbi-button-action {
+	background: var(--sr-blue);
+	border-color: var(--sr-blue);
+	color: var(--sr-cta-text);
+}
+
+.sr-page .cbi-button-add:hover,
+.sr-page .cbi-button-action:hover {
+	background: var(--sr-blue-hover);
+	border-color: var(--sr-blue-hover);
+	color: var(--sr-cta-text);
+}
+
+.sr-page .cbi-button-remove {
+	background: var(--sr-red-soft);
+	border-color: var(--sr-red-border);
+	color: var(--sr-red-text);
+}
+
+.sr-page .cbi-button-remove:hover {
+	background: var(--sr-red);
+	border-color: var(--sr-red);
+	color: #ffffff;
+}
+
 .sr-page input[type="text"],
 .sr-page input[type="password"],
 .sr-page select {
@@ -1172,6 +1230,11 @@
 	border: 1px solid var(--sr-input-border);
 	border-radius: 7px;
 	transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.sr-page select option {
+	background: var(--sr-card);
+	color: var(--sr-text);
 }
 
 .sr-page input[type="text"]:focus,

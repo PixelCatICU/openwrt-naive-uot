@@ -3,6 +3,9 @@
 [ "${INTERFACE:-}" = "loopback" ] && exit 0
 ENABLED="$(uci -q get naive-uot.main.enabled || echo 0)"
 [ "$ENABLED" = "1" ] || exit 0
+TUN_NAME="$(uci -q get naive-uot.main.tun_name || echo naive0)"
+[ -n "$TUN_NAME" ] || TUN_NAME="naive0"
+[ "${DEVICE:-}" = "$TUN_NAME" ] && exit 0
 router_up=0
 if command -v pidof >/dev/null 2>&1 && pidof naive-router >/dev/null 2>&1; then
 	router_up=1
@@ -18,4 +21,8 @@ else
 	done
 fi
 [ "$router_up" = "1" ] || exit 0
-/usr/share/naive-uot/firewall.sh restart >/dev/null 2>&1 || true
+# Run asynchronously so netifd hotplug queue is never blocked; refresh server_ips.txt for anti-loop bypass
+(
+	/usr/share/naive-uot/gen_config.sh --refresh-server-ips >/dev/null 2>&1 || true
+	/usr/share/naive-uot/firewall.sh restart >/dev/null 2>&1 || true
+) </dev/null >/dev/null 2>&1 &

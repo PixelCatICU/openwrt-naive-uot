@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-VERSION="${VERSION:-1.2.4-1}"
+VERSION="${VERSION:-1.2.5-1}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -167,20 +167,21 @@ luci_conffiles = b"""/etc/config/naive-uot
 """
 
 luci_preinst = b"""#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
 [ -L /usr/libexec/rpcd/luci.naive-uot ] && rm -f /usr/libexec/rpcd/luci.naive-uot
 exit 0
 """
 
 luci_postinst = b"""#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null || true
 /etc/init.d/rpcd reload >/dev/null 2>&1 || true
 exit 0
 """
 
 luci_prerm = b"""#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+[ "${1:-}" = "upgrade" ] && exit 0
 /etc/init.d/naive-uot stop >/dev/null 2>&1 || true
 /etc/init.d/naive-uot disable >/dev/null 2>&1 || true
 rm -f /usr/share/nftables.d/chain-pre/forward/90-naive-uot.nft /usr/share/nftables.d/chain-pre/input/90-naive-uot.nft /usr/share/nftables.d/chain-pre/output/90-naive-uot.nft 2>/dev/null || true

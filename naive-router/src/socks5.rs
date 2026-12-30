@@ -313,6 +313,7 @@ pub async fn socks5_connect(
     target: &TargetAddr,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
+    let proxy_addr = proxy_addr.trim();
     if let Ok(sa) = proxy_addr.parse::<SocketAddr>() {
         return socks5_connect_addr(normalize_socket_addr(sa), target, timeout).await;
     }

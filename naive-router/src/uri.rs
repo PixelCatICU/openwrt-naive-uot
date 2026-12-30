@@ -43,6 +43,21 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn strip_scheme_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn has_supported_scheme(s: &str) -> bool {
+    strip_scheme_ci(s, "naive+https://").is_some()
+        || strip_scheme_ci(s, "naive+quic://").is_some()
+        || strip_scheme_ci(s, "https://").is_some()
+        || strip_scheme_ci(s, "quic://").is_some()
+}
+
 /// Parse one `naive+https://` or `naive+quic://` (or `https://`/`quic://`) URI.
 pub fn parse_naive_uri(raw: &str) -> Result<ParsedNode, String> {
     let s = raw.trim();
@@ -50,13 +65,13 @@ pub fn parse_naive_uri(raw: &str) -> Result<ParsedNode, String> {
         return Err("empty URI".to_string());
     }
 
-    let (protocol, rest) = if let Some(r) = s.strip_prefix("naive+https://") {
+    let (protocol, rest) = if let Some(r) = strip_scheme_ci(s, "naive+https://") {
         ("https".to_string(), r)
-    } else if let Some(r) = s.strip_prefix("naive+quic://") {
+    } else if let Some(r) = strip_scheme_ci(s, "naive+quic://") {
         ("quic".to_string(), r)
-    } else if let Some(r) = s.strip_prefix("https://") {
+    } else if let Some(r) = strip_scheme_ci(s, "https://") {
         ("https".to_string(), r)
-    } else if let Some(r) = s.strip_prefix("quic://") {
+    } else if let Some(r) = strip_scheme_ci(s, "quic://") {
         ("quic".to_string(), r)
     } else {
         return Err(format!("unsupported scheme in URI: {s}"));
@@ -112,7 +127,10 @@ pub fn parse_naive_uri(raw: &str) -> Result<ParsedNode, String> {
                     if n <= 2 {
                         uot_version = n;
                     }
-                } else if val.eq_ignore_ascii_case("false") || val.eq_ignore_ascii_case("off") {
+                } else if val.eq_ignore_ascii_case("false")
+                    || val.eq_ignore_ascii_case("off")
+                    || val.eq_ignore_ascii_case("no")
+                {
                     uot_version = 0;
                 }
             }
@@ -180,12 +198,12 @@ fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), S
     }
 
     if let Some((h, p)) = hp.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err(format!("invalid host:port (wrap IPv6 literals in []): {hp}"));
+        }
         let port = p.parse::<u16>().map_err(|_| format!("invalid port: {p}"))?;
         if port == 0 {
             return Err("port must be 1..=65535".to_string());
-        }
-        if h.is_empty() {
-            return Err("empty server host".to_string());
         }
         Ok((h.to_string(), port))
     } else {
@@ -217,10 +235,7 @@ pub fn parse_import_text(input: &str) -> Vec<ParsedNode> {
             continue;
         }
         let cleaned_line = l.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';');
-        let starts_with_scheme = cleaned_line.starts_with("naive+https://")
-            || cleaned_line.starts_with("naive+quic://")
-            || cleaned_line.starts_with("https://")
-            || cleaned_line.starts_with("quic://");
+        let starts_with_scheme = has_supported_scheme(cleaned_line);
         if starts_with_scheme && cleaned_line.matches("://").count() == 1 {
             if let Ok(node) = parse_naive_uri(cleaned_line) {
                 results.push(node);
@@ -230,11 +245,7 @@ pub fn parse_import_text(input: &str) -> Vec<ParsedNode> {
         // Extract token starting with naive+https:// or naive+quic:// anywhere on the line
         for token in l.split_whitespace() {
             let cleaned = token.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';');
-            if cleaned.starts_with("naive+https://")
-                || cleaned.starts_with("naive+quic://")
-                || cleaned.starts_with("https://")
-                || cleaned.starts_with("quic://")
-            {
+            if has_supported_scheme(cleaned) {
                 if let Ok(node) = parse_naive_uri(cleaned) {
                     results.push(node);
                 }

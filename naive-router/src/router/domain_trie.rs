@@ -422,6 +422,19 @@ impl DomainMatcher {
 
         // AdBlock / GFWList format: ||example.com^ or ||example.com
         if let Some(rest) = line.strip_prefix("||") {
+            // Skip AdBlock rules with conditional or negation modifiers (e.g. $badfilter,
+            // $domain=..., $third-party, $script) so exception/scoped rules never block a domain globally.
+            if let Some((_, opts)) = rest.split_once('$') {
+                let all_unconditional = opts.split(',').all(|opt| {
+                    let o = opt.trim();
+                    o.is_empty()
+                        || o.eq_ignore_ascii_case("important")
+                        || o.eq_ignore_ascii_case("all")
+                });
+                if !all_unconditional {
+                    return false;
+                }
+            }
             let dom = rest
                 .split(['^', '/', '$', ':'])
                 .next()

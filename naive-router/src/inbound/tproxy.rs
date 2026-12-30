@@ -141,19 +141,21 @@ mod linux_tproxy {
             }
         });
 
-        spawn_tproxy_tcp_loop(ctx.clone(), tcp_v4);
-        spawn_tproxy_udp_loop(udp_pool.clone(), udp_v4)?;
+        spawn_tproxy_tcp_loop(ctx.clone(), tcp_v4, v4_addr.port());
+        spawn_tproxy_udp_loop(udp_pool.clone(), udp_v4, v4_addr.port())?;
 
         if ctx.cfg.ipv6 {
             match ctx.cfg.tproxy.listen_v6.parse::<SocketAddr>() {
                 Ok(v6_addr) => {
                     match bind_transparent_tcp(v6_addr) {
-                        Ok(tcp_v6) => spawn_tproxy_tcp_loop(ctx.clone(), tcp_v6),
+                        Ok(tcp_v6) => spawn_tproxy_tcp_loop(ctx.clone(), tcp_v6, v6_addr.port()),
                         Err(e) => eprintln!("[tproxy] warning: IPv6 TCP bind {v6_addr} failed: {e}"),
                     }
                     match bind_transparent_udp(v6_addr) {
                         Ok(udp_v6) => {
-                            if let Err(e) = spawn_tproxy_udp_loop(udp_pool.clone(), udp_v6) {
+                            if let Err(e) =
+                                spawn_tproxy_udp_loop(udp_pool.clone(), udp_v6, v6_addr.port())
+                            {
                                 eprintln!("[tproxy] warning: IPv6 UDP loop failed: {e}");
                             }
                         }
@@ -172,7 +174,22 @@ mod linux_tproxy {
         Ok(())
     }
 
-    fn spawn_tproxy_tcp_loop(ctx: Arc<RouterContext>, listener: TcpListener) {
+    /// Detect direct connections/packets addressed to this router's own TProxy listener
+    /// (which would otherwise dial back into TProxy in an infinite self-loop DoS).
+    fn is_tproxy_self_loop(orig_dst: SocketAddr, listen_port: u16) -> bool {
+        if orig_dst.port() != listen_port {
+            return false;
+        }
+        let ip = orig_dst.ip();
+        if ip.is_loopback() || ip.is_unspecified() {
+            return true;
+        }
+        // Without IP_TRANSPARENT/IP_FREEBIND, binding a temporary UDP socket on port 0 succeeds
+        // iff `ip` is assigned to a local interface on this host.
+        std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
+    }
+
+    fn spawn_tproxy_tcp_loop(ctx: Arc<RouterContext>, listener: TcpListener, listen_port: u16) {
         tokio::spawn(async move {
             loop {
                 let (stream, peer) = match listener.accept().await {
@@ -188,6 +205,9 @@ mod linux_tproxy {
                 };
                 let peer = normalize_socket_addr(peer);
                 let orig_dst = normalize_socket_addr(orig_dst);
+                if is_tproxy_self_loop(orig_dst, listen_port) {
+                    continue;
+                }
                 let _ = stream.set_nodelay(true);
                 let c = ctx.clone();
                 tokio::spawn(async move {
@@ -197,7 +217,11 @@ mod linux_tproxy {
         });
     }
 
-    fn spawn_tproxy_udp_loop(pool: Arc<UdpRelayPool>, sock: Socket) -> io::Result<()> {
+    fn spawn_tproxy_udp_loop(
+        pool: Arc<UdpRelayPool>,
+        sock: Socket,
+        listen_port: u16,
+    ) -> io::Result<()> {
         // SAFETY: `sock` is an exclusively owned, open, non-blocking UDP socket whose
         // lifetime is managed solely by `AsyncFd`.
         let async_fd = unsafe { AsyncFd::register(sock)? };
@@ -211,6 +235,9 @@ mod linux_tproxy {
                 loop {
                     match recv_tproxy_udp(async_fd.as_raw_fd(), &mut buf) {
                         Ok((n, peer, orig_dst)) => {
+                            if is_tproxy_self_loop(orig_dst, listen_port) {
+                                continue;
+                            }
                             let p = pool.clone();
                             let data = buf[..n].to_vec();
                             tokio::spawn(async move {
@@ -358,6 +385,7 @@ mod linux_tproxy {
         }
         set_ip_transparent(sock.as_raw_fd(), src.is_ipv6())?;
         set_socket_mark(&sock, so_mark)?;
+        sock.set_nonblocking(true)?;
         sock.bind(&src.into())?;
         sock.send_to(payload, &dst.into())?;
         Ok(())

@@ -156,7 +156,7 @@ async fn run_daemon(cfg: RouterConfig) {
     }
 
     // 2. Start local control HTTP API
-    {
+    if !cfg.api.listen.trim().is_empty() {
         let api_ctx = ctx.clone();
         tokio::spawn(async move {
             if let Err(e) = serve_api(api_ctx).await {
@@ -201,11 +201,16 @@ async fn run_daemon(cfg: RouterConfig) {
         loop {
             tokio::select! {
                 _ = sighup.recv() => {
-                    let st = ctx.reload_rules();
-                    eprintln!(
-                        "[router] SIGHUP reloaded rules: chinalist={}, chnroute_v4={}, chnroute_v6={}, gfwlist={}, adblock={}",
-                        st.chinalist_domains, st.chnroute_v4, st.chnroute_v6, st.gfwlist_domains, st.adblock_domains
-                    );
+                    let c = ctx.clone();
+                    match tokio::task::spawn_blocking(move || c.reload_rules()).await {
+                        Ok(st) => {
+                            eprintln!(
+                                "[router] SIGHUP reloaded rules: chinalist={}, chnroute_v4={}, chnroute_v6={}, gfwlist={}, adblock={}",
+                                st.chinalist_domains, st.chnroute_v4, st.chnroute_v6, st.gfwlist_domains, st.adblock_domains
+                            );
+                        }
+                        Err(e) => eprintln!("[router] SIGHUP reload task error: {e}"),
+                    }
                 }
                 _ = sigterm.recv() => {
                     eprintln!("[router] SIGTERM received, shutting down cleanly");

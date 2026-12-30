@@ -13,11 +13,11 @@ pub use udp_pool::{UdpRelayPool, UdpReply};
 use crate::config::{RouterConfig, UpstreamConfig};
 use crate::dns::SplitDnsService;
 use crate::router::RuleEngine;
-use crate::socks5::{normalize_socket_addr, socks5_connect, TargetAddr};
+use crate::socks5::{normalize_ip, normalize_socket_addr, socks5_connect, TargetAddr};
 use serde::Serialize;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -88,12 +88,13 @@ impl UpstreamManager {
     pub fn active_socks(&self) -> String {
         if self.cfg.failover_enabled && self.using_backup.load(Ordering::Relaxed) {
             if let Some(ref b) = self.cfg.backup_socks {
-                if !b.is_empty() {
-                    return b.clone();
+                let trimmed = b.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
                 }
             }
         }
-        self.cfg.primary_socks.clone()
+        self.cfg.primary_socks.trim().to_string()
     }
 
     /// Return the pre-parsed `SocketAddr` for the active upstream SOCKS5 endpoint (if IP:port).
@@ -104,7 +105,7 @@ impl UpstreamManager {
                 .cfg
                 .backup_socks
                 .as_deref()
-                .map(|s| !s.is_empty())
+                .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
         {
             return self.backup_addr;
@@ -119,7 +120,7 @@ impl UpstreamManager {
                 .cfg
                 .backup_socks
                 .as_deref()
-                .map(|s| !s.is_empty())
+                .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
         UpstreamStatus {
             active_role: if on_backup { "backup" } else { "primary" }.to_string(),
@@ -191,13 +192,24 @@ impl UpstreamManager {
 }
 
 async fn probe_upstream_alive(socks: &str, host: &str, port: u16) -> bool {
-    let target = TargetAddr::Domain(host.to_string(), port);
+    let trimmed = host.trim();
+    let bare = trimmed.trim_start_matches('[').trim_end_matches(']');
+    let (target, host_header) = if let Ok(ip) = bare.parse::<IpAddr>() {
+        let norm = normalize_ip(ip);
+        let hdr = match norm {
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            IpAddr::V4(v4) => v4.to_string(),
+        };
+        (TargetAddr::Ip(SocketAddr::new(norm, port)), hdr)
+    } else {
+        (TargetAddr::Domain(trimmed.to_string(), port), trimmed.to_string())
+    };
     let Ok(mut stream) = socks5_connect(socks, &target, Duration::from_secs(5)).await else {
         return false;
     };
-    if port == 80 && !host.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+    if port == 80 && !host_header.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
         let req = format!(
-            "HEAD /generate_204 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            "HEAD /generate_204 HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
         );
         if tokio::time::timeout(Duration::from_secs(4), stream.write_all(req.as_bytes()))
             .await
@@ -206,14 +218,19 @@ async fn probe_upstream_alive(socks: &str, host: &str, port: u16) -> bool {
         {
             return false;
         }
-        let mut resp = [0u8; 32];
+        let mut prefix = [0u8; 5];
         matches!(
-            tokio::time::timeout(Duration::from_secs(4), stream.read(&mut resp)).await,
-            Ok(Ok(n)) if n >= 5 && resp[..n].starts_with(b"HTTP/")
+            tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut prefix)).await,
+            Ok(Ok(_)) if &prefix == b"HTTP/"
         )
     } else {
         true
     }
+}
+
+fn reload_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 pub struct RouterContext {
@@ -227,6 +244,7 @@ pub struct RouterContext {
 
 impl RouterContext {
     pub fn reload_rules(&self) -> crate::router::RuleStats {
+        let _serial = reload_lock().lock().unwrap();
         let mut cfg = self.cfg.clone();
         cfg.routing_mode = self.rules.read().unwrap().mode;
         let new_engine = RuleEngine::build(&cfg);
@@ -248,6 +266,7 @@ impl RouterContext {
         &self,
         mode: crate::config::RoutingMode,
     ) -> crate::router::RuleStats {
+        let _serial = reload_lock().lock().unwrap();
         let mut cfg = self.cfg.clone();
         cfg.routing_mode = mode;
         let new_engine = RuleEngine::build(&cfg);

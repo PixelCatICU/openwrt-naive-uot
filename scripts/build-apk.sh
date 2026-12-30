@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-VERSION="${VERSION:-1.2.4-1}"
+VERSION="${VERSION:-1.2.5-1}"
 APK_BIN="${APK_BIN:-$(command -v apk || echo /tmp/apk-tools-host/bin/apk)}"
 SKIP_BUILD="${SKIP_BUILD:-1}"
 
@@ -293,18 +293,18 @@ with tempfile.TemporaryDirectory() as work_dir:
 
     script_dir = os.path.join(work_dir, "luci-scripts")
     luci_preinst = b"""#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
 [ -L /usr/libexec/rpcd/luci.naive-uot ] && rm -f /usr/libexec/rpcd/luci.naive-uot
 exit 0
 """
     luci_postinst = b"""#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null || true
 /etc/init.d/rpcd reload >/dev/null 2>&1 || true
 exit 0
 """
     luci_prerm = b"""#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
 /etc/init.d/naive-uot stop >/dev/null 2>&1 || true
 /etc/init.d/naive-uot disable >/dev/null 2>&1 || true
 rm -f /usr/share/nftables.d/chain-pre/forward/90-naive-uot.nft /usr/share/nftables.d/chain-pre/input/90-naive-uot.nft /usr/share/nftables.d/chain-pre/output/90-naive-uot.nft 2>/dev/null || true

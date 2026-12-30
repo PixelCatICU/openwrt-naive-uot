@@ -343,7 +343,11 @@ impl RouterConfig {
         }
         if self.tun.name.is_empty()
             || self.tun.name.len() >= 16
-            || self.tun.name.bytes().any(|b| b == 0 || b == b'/' || b.is_ascii_whitespace())
+            || self
+                .tun
+                .name
+                .bytes()
+                .any(|b| b == 0 || b == b'/' || b == b':' || b.is_ascii_control() || b.is_ascii_whitespace())
         {
             return Err(format!("invalid tun.name: {:?}", self.tun.name));
         }
@@ -351,13 +355,31 @@ impl RouterConfig {
         if primary.is_empty() || primary.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
             return Err("upstream.primary_socks must be a valid host:port".to_string());
         }
+        if let Some(ref backup) = self.upstream.backup_socks {
+            let b = backup.trim();
+            if !b.is_empty() && b.bytes().any(|c| c.is_ascii_control() || c.is_ascii_whitespace()) {
+                return Err("upstream.backup_socks must be a valid host:port".to_string());
+            }
+        }
         if self.upstream.probe_host.trim().is_empty()
             || self.upstream.probe_host.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         {
             return Err(format!("invalid upstream.probe_host: {:?}", self.upstream.probe_host));
         }
-        if self.proxy_mode == ProxyMode::Tproxy && self.tproxy.listen_v4.parse::<std::net::SocketAddr>().is_err() {
-            return Err(format!("invalid tproxy.listen_v4: {}", self.tproxy.listen_v4));
+        if self.upstream.probe_port == 0 {
+            return Err("invalid upstream.probe_port: 0 (expected 1..=65535)".to_string());
+        }
+        if self.proxy_mode == ProxyMode::Tproxy {
+            match self.tproxy.listen_v4.parse::<std::net::SocketAddr>() {
+                Ok(std::net::SocketAddr::V4(_)) => {}
+                _ => return Err(format!("invalid tproxy.listen_v4: {}", self.tproxy.listen_v4)),
+            }
+            if self.ipv6 && !self.tproxy.listen_v6.trim().is_empty() {
+                match self.tproxy.listen_v6.parse::<std::net::SocketAddr>() {
+                    Ok(std::net::SocketAddr::V6(_)) => {}
+                    _ => return Err(format!("invalid tproxy.listen_v6: {}", self.tproxy.listen_v6)),
+                }
+            }
         }
         if self.mixed.enabled && self.mixed.listen.parse::<std::net::SocketAddr>().is_err() {
             return Err(format!("invalid mixed.listen: {}", self.mixed.listen));

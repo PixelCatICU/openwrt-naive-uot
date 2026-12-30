@@ -2,7 +2,7 @@
 
 use crate::dns::wire::{build_query, QTYPE_A};
 use crate::inbound::RouterContext;
-use crate::socks5::{dial_direct_tcp, socks5_connect, TargetAddr};
+use crate::socks5::{dial_direct_tcp, normalize_ip, normalize_socket_addr, socks5_connect, TargetAddr};
 use crate::uot::UotConn;
 use serde::Serialize;
 use std::io;
@@ -51,8 +51,12 @@ struct ProbeResponse {
 }
 
 pub async fn serve_api(ctx: Arc<RouterContext>) -> io::Result<()> {
-    let listener = TcpListener::bind(&ctx.cfg.api.listen).await?;
-    eprintln!("[api] listening on http://{}", ctx.cfg.api.listen);
+    let listen = ctx.cfg.api.listen.trim();
+    if listen.is_empty() {
+        return Ok(());
+    }
+    let listener = TcpListener::bind(listen).await?;
+    eprintln!("[api] listening on http://{listen}");
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
@@ -134,11 +138,17 @@ pub async fn handle_http_api(ctx: Arc<RouterContext>, mut stream: TcpStream) -> 
             ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
         }
         ("POST", "/reload") | ("GET", "/reload") => {
-            let stats = ctx.reload_rules();
-            (
-                "200 OK",
-                serde_json::json!({ "ok": true, "rules": stats }).to_string(),
-            )
+            let c = ctx.clone();
+            match tokio::task::spawn_blocking(move || c.reload_rules()).await {
+                Ok(stats) => (
+                    "200 OK",
+                    serde_json::json!({ "ok": true, "rules": stats }).to_string(),
+                ),
+                Err(_) => (
+                    "500 Internal Server Error",
+                    serde_json::json!({ "ok": false, "error": "reload task failed" }).to_string(),
+                ),
+            }
         }
         ("POST", "/mode") | ("GET", "/mode") => {
             let raw_mode = query_param(query, "routing_mode")
@@ -146,16 +156,23 @@ pub async fn handle_http_api(ctx: Arc<RouterContext>, mut stream: TcpStream) -> 
                 .unwrap_or_default();
             match parse_routing_mode(&raw_mode) {
                 Some(mode) => {
-                    let stats = ctx.set_routing_mode(mode);
-                    (
-                        "200 OK",
-                        serde_json::json!({
-                            "ok": true,
-                            "routing_mode": mode,
-                            "rules": stats
-                        })
-                        .to_string(),
-                    )
+                    let c = ctx.clone();
+                    match tokio::task::spawn_blocking(move || c.set_routing_mode(mode)).await {
+                        Ok(stats) => (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "routing_mode": mode,
+                                "rules": stats
+                            })
+                            .to_string(),
+                        ),
+                        Err(_) => (
+                            "500 Internal Server Error",
+                            serde_json::json!({ "ok": false, "error": "mode switch task failed" })
+                                .to_string(),
+                        ),
+                    }
                 }
                 None => (
                     "400 Bad Request",
@@ -227,6 +244,7 @@ fn validate_loopback_socks_addr(raw: &str) -> Result<SocketAddr, String> {
         .trim()
         .parse()
         .map_err(|_| "addr must be a valid loopback ip:port".to_string())?;
+    let sa = normalize_socket_addr(sa);
     if !sa.ip().is_loopback() || sa.port() == 0 {
         return Err("addr must be a loopback address with non-zero port".to_string());
     }
@@ -270,8 +288,9 @@ async fn probe_direct_cn(so_mark: u32) -> ProbeItem {
 }
 
 async fn probe_socks_tcp(socks: &str, host: &str, port: u16) -> ProbeItem {
-    if host.trim().is_empty()
-        || host
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
@@ -282,12 +301,22 @@ async fn probe_socks_tcp(socks: &str, host: &str, port: u16) -> ProbeItem {
         };
     }
     let t0 = Instant::now();
-    let target = TargetAddr::Domain(host.to_string(), port);
+    let bare = trimmed.trim_start_matches('[').trim_end_matches(']');
+    let (target, host_header) = if let Ok(ip) = bare.parse::<IpAddr>() {
+        let norm = normalize_ip(ip);
+        let hdr = match norm {
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            IpAddr::V4(v4) => v4.to_string(),
+        };
+        (TargetAddr::Ip(SocketAddr::new(norm, port)), hdr)
+    } else {
+        (TargetAddr::Domain(trimmed.to_string(), port), trimmed.to_string())
+    };
     match socks5_connect(socks, &target, Duration::from_secs(6)).await {
         Ok(mut stream) => {
             if port == 80 {
                 let req = format!(
-                    "HEAD /generate_204 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+                    "HEAD /generate_204 HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
                 );
                 if let Err(e) = tokio::time::timeout(
                     Duration::from_secs(4),
@@ -303,12 +332,14 @@ async fn probe_socks_tcp(socks: &str, host: &str, port: u16) -> ProbeItem {
                         detail: e.to_string(),
                     };
                 }
-                let mut resp = [0u8; 64];
-                match tokio::time::timeout(Duration::from_secs(4), stream.read(&mut resp)).await {
-                    Ok(Ok(n)) if n >= 5 && resp[..n].starts_with(b"HTTP/") => ProbeItem {
+                let mut prefix = [0u8; 5];
+                match tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut prefix))
+                    .await
+                {
+                    Ok(Ok(_)) if &prefix == b"HTTP/" => ProbeItem {
                         ok: true,
                         latency_ms: t0.elapsed().as_millis() as u64,
-                        detail: format!("{host}:{port} via {socks}"),
+                        detail: format!("{trimmed}:{port} via {socks}"),
                     },
                     Ok(Ok(_)) => ProbeItem {
                         ok: false,
@@ -330,7 +361,7 @@ async fn probe_socks_tcp(socks: &str, host: &str, port: u16) -> ProbeItem {
                 ProbeItem {
                     ok: true,
                     latency_ms: t0.elapsed().as_millis() as u64,
-                    detail: format!("{host}:{port} via {socks}"),
+                    detail: format!("{trimmed}:{port} via {socks}"),
                 }
             }
         }
@@ -370,7 +401,14 @@ async fn probe_proxy_uot(socks: &str, uot_version: u8) -> ProbeItem {
         }
     };
     let query = build_query(0x1337, "cloudflare.com", QTYPE_A);
-    if let Err(e) = conn.send_packet(&dns_dst, &query).await {
+    if let Err(e) = tokio::time::timeout(
+        Duration::from_secs(4),
+        conn.send_packet(&dns_dst, &query),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UoT probe write timeout"))
+    .and_then(|r| r)
+    {
         return ProbeItem {
             ok: false,
             latency_ms: 0,
@@ -378,11 +416,15 @@ async fn probe_proxy_uot(socks: &str, uot_version: u8) -> ProbeItem {
         };
     }
     match tokio::time::timeout(Duration::from_secs(5), conn.recv_packet()).await {
-        Ok(Ok((_, resp))) if resp.len() >= 12 && resp[0] == 0x13 && resp[1] == 0x37 => ProbeItem {
-            ok: true,
-            latency_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("UoT v{uot_version} DNS 1.1.1.1:53 OK"),
-        },
+        Ok(Ok((_, resp)))
+            if resp.len() >= 12 && (resp[2] & 0x80) != 0 && resp[0] == 0x13 && resp[1] == 0x37 =>
+        {
+            ProbeItem {
+                ok: true,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                detail: format!("UoT v{uot_version} DNS 1.1.1.1:53 OK"),
+            }
+        }
         Ok(Ok(_)) => ProbeItem {
             ok: false,
             latency_ms: 0,

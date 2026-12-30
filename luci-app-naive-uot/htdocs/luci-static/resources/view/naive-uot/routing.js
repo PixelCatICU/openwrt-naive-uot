@@ -37,19 +37,40 @@ return view.extend({
 		var tableHost = E('div');
 		var totalRulesBadge = E('span', { 'class': 'sr-badge sr-badge-blue' });
 		var renderRuleTable;
+		var trackedRuleOpts = [];
+
+		var hasUnsavedRuleFormEdits = function() {
+			for (var i = 0; i < trackedRuleOpts.length; i++) {
+				var item = trackedRuleOpts[i];
+				var cur = item.opt.formvalue('rules');
+				if (cur === undefined || cur === null) continue;
+				var saved = uci.get('naive-uot', 'rules', item.key);
+				if (saved === undefined || saved === null) saved = item.defVal;
+				if (String(cur) !== String(saved)) return true;
+			}
+			return false;
+		};
 
 		var warnUnsavedUrlChanges = function() {
-			var ch = uci.changes();
-			if (ch && ch['naive-uot'] && ch['naive-uot'].length > 0) {
-				ui.addNotification(null, E('p', _('提示：检测到有未保存的订阅 URL 更改，本次更新将使用已保存的 URL；如需生效新 URL，请先点击页面底部「保存并应用」。')), 'warning');
+			var notify = function() {
+				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('提示：检测到有未保存的订阅 URL 更改，本次更新将使用已保存的 URL；如需生效新 URL，请先点击页面底部「保存并应用」。'))), 'warning');
+			};
+			if (hasUnsavedRuleFormEdits()) {
+				notify();
+				return;
 			}
+			Promise.resolve(uci.changes()).then(function(ch) {
+				if (ch && ch['naive-uot'] && ch['naive-uot'].length > 0) {
+					notify();
+				}
+			}).catch(function() {});
 		};
 
 		var refreshRuleMeta = function() {
 			return naiveRpc.status().then(function(newSt) {
 				renderRuleTable((newSt && newSt.rules_meta) || {});
 			}).catch(function(err) {
-				ui.addNotification(null, E('p', _('刷新规则状态失败：') + naiveRpc.errorMessage(err)), 'error');
+				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('刷新规则状态失败：') + naiveRpc.errorMessage(err))), 'error');
 			});
 		};
 
@@ -63,7 +84,7 @@ return view.extend({
 				return E('div', { 'class': 'sr-row' }, [
 					E('div', { 'style': 'min-width:0;flex:1 1 auto;' }, [
 						E('div', { 'class': 'sr-row-label' }, def.label),
-						E('div', { 'class': 'sr-row-sub' }, _('上次更新: ') + (info.updated || 'never'))
+						E('div', { 'class': 'sr-row-sub' }, naiveRpc.textNode(_('上次更新: ') + (info.updated || 'never')))
 					]),
 					E('div', { 'class': 'sr-row-right' }, [
 						E('span', {
@@ -76,12 +97,12 @@ return view.extend({
 								warnUnsavedUrlChanges();
 								return naiveRpc.update('rule', def.key).then(function(r) {
 									if (r && r.ok === false) {
-										ui.addNotification(null, E('p', _('触发更新失败：') + (r.error || '')), 'warning');
+										ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('触发更新失败：') + (r.error || ''))), 'warning');
 										return;
 									}
-									ui.addNotification(null, E('p', _('已触发更新：') + def.label + _('，完成后自动热重载不断网。')), 'info');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('已触发更新：') + def.label + _('，完成后自动热重载不断网。'))), 'info');
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', _('触发更新失败：') + naiveRpc.errorMessage(err)), 'error');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('触发更新失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('立即更新')),
@@ -92,12 +113,12 @@ return view.extend({
 							'click': ui.createHandlerFn(self, function() {
 								return naiveRpc.update('rollback_rule', def.key).then(function(r) {
 									if (r && r.ok) {
-										ui.addNotification(null, E('p', _('已回滚上一版规则并热重载。')), 'info');
+										ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('已回滚上一版规则并热重载。'))), 'info');
 										return refreshRuleMeta();
 									}
-									ui.addNotification(null, E('p', ((r && r.error) || _('没有可回滚的备份。'))), 'warning');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode((r && r.error) || _('没有可回滚的备份。'))), 'warning');
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', _('规则回滚失败：') + naiveRpc.errorMessage(err)), 'error');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('规则回滚失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('回滚'))
@@ -111,22 +132,25 @@ return view.extend({
 
 		renderRuleTable(st.rules_meta || {});
 
-		// Local Custom Whitelist / Blacklist Editor
+		// Local Custom Whitelist / Blacklist Editor (assign .value directly to avoid LuCI E() HTML parsing)
 		var taDirect = E('textarea', {
 			'class': 'sr-textarea',
 			'placeholder': '# 每行一条：支持域名后缀、full:精确域名、keyword:关键词、IPv4/IPv6 CIDR\n# 示例:\ncompany-intranet.com\n114.114.114.114/32'
-		}, customRules.direct || '');
+		});
+		taDirect.value = customRules.direct || '';
 
 		var taProxy = E('textarea', {
 			'class': 'sr-textarea',
 			'placeholder': '# 强制走代理的黑名单（优先级高于大陆白名单与内核绕过）\n# 示例:\nopenai.com\nclaude.ai\n1.1.1.1/32'
-		}, customRules.proxy || '');
+		});
+		taProxy.value = customRules.proxy || '';
 
 		var taBlock = E('textarea', {
 			'class': 'sr-textarea',
 			'style': 'min-height:90px;',
 			'placeholder': '# 强制屏蔽的域名或 IP（DNS 返回 NXDOMAIN，连接直接丢弃）\n# 示例:\ntracking.example.com'
-		}, customRules.block || '');
+		});
+		taBlock.value = customRules.block || '';
 
 		// UCI Map for Remote Rule Subscription URLs + LAN Device ACL
 		var m = new form.Map('naive-uot', _('分流规则、黑白名单与局域网设备控制'),
@@ -134,19 +158,27 @@ return view.extend({
 
 		var s = m.section(form.NamedSection, 'rules', 'rules', _('远程白名单 / 黑名单订阅源设置'));
 		var addRuleOpt = function(enKey, urlKey, title, urlDesc) {
+			var defEn = enKey.indexOf('remote_') === -1 ? '1' : '0';
 			var o = s.option(form.Flag, enKey, _('启用 ') + title);
-			o.default = enKey.indexOf('remote_') === -1 ? '1' : '0';
+			o.default = defEn;
+			o.rmempty = false;
+			trackedRuleOpts.push({ key: enKey, opt: o, defVal: defEn });
 			var u = s.option(form.Value, urlKey, title + _(' 订阅 URL'));
 			u.depends(enKey, '1');
 			if (urlDesc) u.description = urlDesc;
+			trackedRuleOpts.push({ key: urlKey, opt: u, defVal: '' });
 		};
 		addRuleOpt('enable_chinalist', 'url_chinalist', _('大陆域名白名单'));
 		var enCn = s.option(form.Flag, 'enable_chnroute', _('启用大陆 IPv4/IPv6 白名单 (chnroute)'));
 		enCn.default = '1';
+		enCn.rmempty = false;
+		trackedRuleOpts.push({ key: 'enable_chnroute', opt: enCn, defVal: '1' });
 		var uCn4 = s.option(form.Value, 'url_chnroute', _('大陆 IPv4 白名单 URL'));
 		uCn4.depends('enable_chnroute', '1');
+		trackedRuleOpts.push({ key: 'url_chnroute', opt: uCn4, defVal: '' });
 		var uCn6 = s.option(form.Value, 'url_chnroute6', _('大陆 IPv6 白名单 URL'));
 		uCn6.depends('enable_chnroute', '1');
+		trackedRuleOpts.push({ key: 'url_chnroute6', opt: uCn6, defVal: '' });
 
 		addRuleOpt('enable_gfwlist', 'url_gfwlist', _('外网代理黑名单 (GFWList)'));
 		addRuleOpt('enable_adblock', 'url_adblock', _('广告屏蔽黑名单 (AdBlock)'));
@@ -205,12 +237,12 @@ return view.extend({
 								warnUnsavedUrlChanges();
 								return naiveRpc.update('rules', '').then(function(r) {
 									if (r && r.ok === false) {
-										ui.addNotification(null, E('p', _('启动批量更新失败：') + (r.error || '')), 'warning');
+										ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('启动批量更新失败：') + (r.error || ''))), 'warning');
 										return;
 									}
-									ui.addNotification(null, E('p', _('已启动全部已启用白名单/黑名单的批量更新（可在“自动更新”或“日志”页查看进度）。')), 'info');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('已启动全部已启用白名单/黑名单的批量更新（可在“自动更新”或“日志”页查看进度）。'))), 'info');
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', _('启动批量更新失败：') + naiveRpc.errorMessage(err)), 'error');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('启动批量更新失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('一键更新全部黑白名单'))
@@ -246,12 +278,12 @@ return view.extend({
 						'click': ui.createHandlerFn(self, function() {
 							return naiveRpc.saveCustomRules(taDirect.value, taProxy.value, taBlock.value).then(function(r) {
 								if (r && r.ok) {
-									ui.addNotification(null, E('p', _('本地黑白名单已保存并热重载生效！')), 'info');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('本地黑白名单已保存并热重载生效！'))), 'info');
 								} else {
-									ui.addNotification(null, E('p', _('保存本地黑白名单失败：') + ((r && r.error) || '')), 'warning');
+									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('保存本地黑白名单失败：') + ((r && r.error) || ''))), 'warning');
 								}
 							}).catch(function(err) {
-								ui.addNotification(null, E('p', _('保存本地黑白名单失败：') + naiveRpc.errorMessage(err)), 'error');
+								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('保存本地黑白名单失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('保存本地黑白名单并热重载'))

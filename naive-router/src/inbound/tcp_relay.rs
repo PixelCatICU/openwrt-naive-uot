@@ -35,11 +35,17 @@ where
     let dst_port = initial_target.port();
     let mut is_fake_or_blocked_range = false;
 
-    // Normalize domain targets that are actually IP literals (e.g. SOCKS5 ATYP=0x03 "198.18.0.5")
+    // Normalize domain targets that are actually IP literals (including `[...]` or trailing `.`,
+    // e.g. SOCKS5 ATYP=0x03 "198.18.0.5." or "[::ffff:198.18.0.5]")
     let normalized_target = match initial_target {
         TargetAddr::Ip(sa) => TargetAddr::Ip(normalize_socket_addr(sa)),
         TargetAddr::Domain(d, port) => {
-            if let Ok(ip) = d.trim().parse::<IpAddr>() {
+            let trimmed = d
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.');
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
                 TargetAddr::Ip(SocketAddr::new(normalize_ip(ip), port))
             } else {
                 TargetAddr::Domain(d, port)
@@ -84,18 +90,19 @@ where
                 }
             }
         }
-        // If this looks like an incomplete TLS ClientHello record, try one more short read within budget
+        // If this looks like an incomplete TLS ClientHello record (e.g. PQ X25519MLKEM768 split
+        // across 2-4 TCP segments on 1280/1492 MTU), read remaining chunks within the 120ms budget.
         if first_buf.len() >= 5 && first_buf[0] == 0x16 && first_buf[1] == 0x03 {
             let record_len = u16::from_be_bytes([first_buf[3], first_buf[4]]) as usize;
             let needed = (5 + record_len).min(4096);
-            if first_buf.len() < needed {
+            for _ in 0..4 {
+                if first_buf.len() >= needed {
+                    break;
+                }
                 let mut extra = vec![0u8; needed - first_buf.len()];
-                if let Ok(Ok(n)) =
-                    tokio::time::timeout_at(peek_deadline, client.read(&mut extra)).await
-                {
-                    if n > 0 {
-                        first_buf.extend_from_slice(&extra[..n]);
-                    }
+                match tokio::time::timeout_at(peek_deadline, client.read(&mut extra)).await {
+                    Ok(Ok(n)) if n > 0 => first_buf.extend_from_slice(&extra[..n]),
+                    _ => break,
                 }
             }
         }
@@ -139,10 +146,18 @@ where
                         // Prefer direct CN UDP DNS (SO_MARK) so we don't loop through local FakeIP dnsmasq
                         let mut resolved = ctx.dns.resolve_direct_ips(dom, ctx.cfg.ipv6).await;
                         if resolved.is_empty() {
-                            if let Ok(addrs) = tokio::net::lookup_host((dom.as_str(), dst_port)).await {
+                            if let Ok(Ok(addrs)) = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                tokio::net::lookup_host((dom.as_str(), dst_port)),
+                            )
+                            .await
+                            {
                                 for sa in addrs.into_iter().map(normalize_socket_addr) {
                                     let ip = sa.ip();
-                                    if !ctx.dns.is_blocked_fakeip_leak(ip) && !resolved.contains(&ip) {
+                                    if (ctx.cfg.ipv6 || ip.is_ipv4())
+                                        && !ctx.dns.is_blocked_fakeip_leak(ip)
+                                        && !resolved.contains(&ip)
+                                    {
                                         resolved.push(ip);
                                     }
                                 }
