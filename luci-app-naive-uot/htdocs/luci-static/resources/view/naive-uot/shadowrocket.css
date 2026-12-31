@@ -68,6 +68,11 @@
 	-moz-osx-font-smoothing: grayscale;
 }
 
+.sr-page.cbi-map {
+	display: block;
+	gap: 0;
+}
+
 .sr-page *,
 .sr-page *::before,
 .sr-page *::after {
@@ -244,6 +249,7 @@
 	background: transparent;
 	background-image: none;
 	border: none;
+	border-radius: 0;
 	box-shadow: none;
 	padding: 0;
 	text-wrap: balance;
@@ -251,6 +257,7 @@
 
 .sr-page > .cbi-map-descr {
 	margin: 0 0 16px;
+	padding: 0;
 	font-size: 13px;
 	line-height: 1.5;
 	color: var(--sr-text-secondary);
@@ -280,6 +287,7 @@
 	background: transparent;
 	background-image: none;
 	border: none;
+	border-radius: 0;
 	box-shadow: none;
 	font-size: 20px;
 	font-weight: 600;
@@ -1095,7 +1103,8 @@
 }
 
 /* Cohesive macOS Sequoia styling for embedded LuCI form.Map sections inside .sr-page */
-.sr-page > .cbi-section {
+.sr-page > .cbi-section,
+.sr-page > .cbi-section:last-child {
 	background: var(--sr-card);
 	border: 1px solid var(--sr-border);
 	border-radius: var(--sr-radius);
@@ -1110,15 +1119,34 @@
 	background: transparent;
 }
 
+.sr-page [data-tab-title] {
+	background: transparent;
+	border: none;
+	border-radius: 0;
+	box-shadow: none;
+	padding: 0;
+	margin: 0;
+}
+
 .sr-page > .cbi-section > h3,
-.sr-page > .cbi-section > legend {
+.sr-page > .cbi-section > h3:first-child,
+.sr-page > .cbi-section > legend,
+.sr-page [data-tab-title] > h3:first-child {
+	display: block;
+	width: 100%;
 	margin: 0 0 12px;
 	padding: 0 0 10px;
 	font-size: 14.5px;
 	font-weight: 600;
+	line-height: 1.4;
 	letter-spacing: -0.01em;
 	color: var(--sr-text);
+	background: transparent;
+	background-image: none;
+	border: none;
 	border-bottom: 1px solid var(--sr-hairline);
+	border-radius: 0;
+	box-shadow: none;
 	text-wrap: balance;
 }
 
@@ -1155,11 +1183,15 @@
 	list-style: none;
 }
 
-.sr-page .cbi-tabmenu > li {
+.sr-page .cbi-tabmenu > li,
+.sr-page .cbi-tabmenu > li.cbi-tab {
 	margin: 0;
 	padding: 0;
 	border: none;
+	border-bottom: none;
+	border-radius: 0;
 	background: transparent;
+	background-color: transparent;
 }
 
 .sr-page .cbi-tabmenu > li > a {
@@ -1214,8 +1246,9 @@
 
 .sr-page .cbi-button {
 	background: var(--sr-btn-ghost-bg);
+	background-color: var(--sr-btn-ghost-bg);
 	background-image: none;
-	color: var(--sr-text);
+	color: var(--sr-text) !important;
 	border: 1px solid var(--sr-btn-ghost-border);
 	border-radius: 6px;
 	text-shadow: none;
@@ -1224,34 +1257,41 @@
 
 .sr-page .cbi-button:hover {
 	background: var(--sr-btn-ghost-hover);
+	background-color: var(--sr-btn-ghost-hover);
 	border-color: var(--sr-blue);
-	color: var(--sr-blue);
+	color: var(--sr-blue) !important;
 }
 
 .sr-page .cbi-button-add,
-.sr-page .cbi-button-action {
+.sr-page .cbi-button-action,
+.sr-page .cbi-button-edit {
 	background: var(--sr-blue);
+	background-color: var(--sr-blue);
 	border-color: var(--sr-blue);
-	color: var(--sr-cta-text);
+	color: var(--sr-cta-text) !important;
 }
 
 .sr-page .cbi-button-add:hover,
-.sr-page .cbi-button-action:hover {
+.sr-page .cbi-button-action:hover,
+.sr-page .cbi-button-edit:hover {
 	background: var(--sr-blue-hover);
+	background-color: var(--sr-blue-hover);
 	border-color: var(--sr-blue-hover);
-	color: var(--sr-cta-text);
+	color: var(--sr-cta-text) !important;
 }
 
 .sr-page .cbi-button-remove {
 	background: var(--sr-red-soft);
+	background-color: var(--sr-red-soft);
 	border-color: var(--sr-red-border);
-	color: var(--sr-red-text);
+	color: var(--sr-red-text) !important;
 }
 
 .sr-page .cbi-button-remove:hover {
 	background: var(--sr-red);
+	background-color: var(--sr-red);
 	border-color: var(--sr-red);
-	color: #ffffff;
+	color: #ffffff !important;
 }
 
 .sr-page .cbi-value-field {
@@ -1439,7 +1479,7 @@
 	.sr-page .table.cbi-section-table .td[data-name="_use"] .cbi-button,
 	.sr-page .table.cbi-section-table .td[data-name="_backup"] .cbi-button,
 	.sr-page .table.cbi-section-table .td[data-name="_test"] .cbi-button {
-		width: 100%;
+		width: 100% !important;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -1664,7 +1704,7 @@
 	}
 
 	.sr-page .cbi-section-create .cbi-button-add {
-		width: 100%;
+		width: 100% !important;
 		min-height: 38px;
 	}
 }

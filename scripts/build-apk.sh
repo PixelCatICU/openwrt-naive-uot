@@ -299,6 +299,7 @@ exit 0
 """
     luci_postinst = b"""#!/bin/sh
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
+touch /www/luci-static/resources/naive-uot/rpc.js /www/luci-static/resources/view/naive-uot/* 2>/dev/null || true
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null || true
 /etc/init.d/rpcd reload >/dev/null 2>&1 || true
 exit 0

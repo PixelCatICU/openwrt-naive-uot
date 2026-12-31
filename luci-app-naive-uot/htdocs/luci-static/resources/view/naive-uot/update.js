@@ -6,6 +6,12 @@
 'require ui';
 'require naive-uot.rpc as naiveRpc';
 
+var textNode = function(str) {
+	return (naiveRpc && typeof naiveRpc.textNode === 'function')
+		? naiveRpc.textNode(str)
+		: document.createTextNode(str == null ? '' : String(str));
+};
+
 return view.extend({
 	load: function() {
 		naiveRpc.ensureStyles();
@@ -32,10 +38,10 @@ return view.extend({
 
 		var vNaiveBadge = E('span', {
 			'class': 'sr-badge ' + (st.naive_exists ? 'sr-badge-green' : 'sr-badge-red')
-		}, naiveRpc.textNode(st.naive_version || _('未安装')));
+		}, textNode(st.naive_version || _('未安装')));
 		var vRouterBadge = E('span', {
 			'class': 'sr-badge ' + (isValidVersion(st.router_version) ? 'sr-badge-blue' : 'sr-badge-red')
-		}, naiveRpc.textNode(st.router_version || _('未安装')));
+		}, textNode(st.router_version || _('未安装')));
 		var vPkgBadge = E('span', {
 			'class': 'sr-badge sr-badge-neutral'
 		}, _('v1.2.5 · 点击“检查最新版本”获取远端版本'));
@@ -156,17 +162,17 @@ return view.extend({
 			var triggerUpdate = function(target, okMsg) {
 				return naiveRpc.update(target, '').then(function(r) {
 					if (r && r.ok === false) {
-						ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('启动更新失败：') + (r.error || ''))), 'warning');
+						ui.addNotification(null, E('p', {}, textNode(_('启动更新失败：') + (r.error || ''))), 'warning');
 						return;
 					}
-					ui.addNotification(null, E('p', {}, naiveRpc.textNode(okMsg)), 'info');
+					ui.addNotification(null, E('p', {}, textNode(okMsg)), 'info');
 					if (triggerTimer) window.clearTimeout(triggerTimer);
 					triggerTimer = window.setTimeout(function() {
 						triggerTimer = null;
 						fetchUpdateLog();
 					}, 500);
 				}).catch(function(err) {
-					ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('启动更新失败：') + naiveRpc.errorMessage(err))), 'error');
+					ui.addNotification(null, E('p', {}, textNode(_('启动更新失败：') + naiveRpc.errorMessage(err))), 'error');
 				});
 			};
 
@@ -177,10 +183,10 @@ return view.extend({
 						'type': 'button',
 						'class': 'sr-btn sr-btn-ghost sr-btn-sm',
 						'click': ui.createHandlerFn(self, function() {
-							ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('正在检查 GitHub 最新版本...'))), 'info');
+							ui.addNotification(null, E('p', {}, textNode(_('正在检查 GitHub 最新版本...'))), 'info');
 							return naiveRpc.update('check', '').then(function(v) {
 								if (!v || v.ok === false) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('版本检查失败：') + ((v && v.error) || ''))), 'warning');
+									ui.addNotification(null, E('p', {}, textNode(_('版本检查失败：') + ((v && v.error) || ''))), 'warning');
 									return;
 								}
 								lastNaiveVer = v.naive_local || '';
@@ -192,7 +198,7 @@ return view.extend({
 								vPkgBadge.className = 'sr-badge sr-badge-blue';
 								vPkgBadge.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.2.5') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
 							}).catch(function(err) {
-								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('版本检查失败：') + naiveRpc.errorMessage(err))), 'error');
+								ui.addNotification(null, E('p', {}, textNode(_('版本检查失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('检查最新版本'))

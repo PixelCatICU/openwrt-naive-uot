@@ -6,6 +6,12 @@
 'require ui';
 'require naive-uot.rpc as naiveRpc';
 
+var textNode = function(str) {
+	return (naiveRpc && typeof naiveRpc.textNode === 'function')
+		? naiveRpc.textNode(str)
+		: document.createTextNode(str == null ? '' : String(str));
+};
+
 return view.extend({
 	load: function() {
 		naiveRpc.ensureStyles();
@@ -108,16 +114,16 @@ return view.extend({
 				renderHero();
 				naiveRpc.toggle(target).then(function(res) {
 					if (res && res.ok === false) {
-						ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('操作失败：') + (res.error || ''))), 'warning');
+						ui.addNotification(null, E('p', {}, textNode(_('操作失败：') + (res.error || ''))), 'warning');
 						return;
 					}
-					ui.addNotification(null, E('p', {}, naiveRpc.textNode(target ? _('总开关已开启，正在启动透明代理服务...') : _('总开关已关闭，防火墙与 DNS 已恢复原生直连。'))), 'info');
+					ui.addNotification(null, E('p', {}, textNode(target ? _('总开关已开启，正在启动透明代理服务...') : _('总开关已关闭，防火墙与 DNS 已恢复原生直连。'))), 'info');
 					if (target === 1) scheduleStatusRefresh(1800);
 					return naiveRpc.status().then(function(newSt) {
 						currentState = newSt || {};
 					}).catch(function() {});
 				}).catch(function(err) {
-					ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('切换总开关失败：') + naiveRpc.errorMessage(err))), 'error');
+					ui.addNotification(null, E('p', {}, textNode(_('切换总开关失败：') + naiveRpc.errorMessage(err))), 'error');
 				}).then(function() {
 					isToggling = false;
 					if (rootEl && rootEl.isConnected) refreshAll(true);
@@ -202,7 +208,7 @@ return view.extend({
 			}
 
 			var nodeLineChildren = [
-				E('span', {}, naiveRpc.textNode(st.active_remark || (activeNodeObj && activeNodeObj.remark) || _('未选择节点')))
+				E('span', {}, textNode(st.active_remark || (activeNodeObj && activeNodeObj.remark) || _('未选择节点')))
 			];
 			if (activeNodeObj) {
 				nodeLineChildren.push(E('span', {
@@ -214,7 +220,7 @@ return view.extend({
 				if (effectiveUot === 2 || effectiveUot === 1) {
 					nodeLineChildren.push(E('span', { 'class': 'sr-badge sr-badge-green' }, 'UoT v' + effectiveUot));
 				}
-				nodeLineChildren.push(E('span', { 'class': 'sr-muted sr-mono' }, naiveRpc.textNode(activeNodeObj.server + ':' + activeNodeObj.port)));
+				nodeLineChildren.push(E('span', { 'class': 'sr-muted sr-mono' }, textNode(activeNodeObj.server + ':' + activeNodeObj.port)));
 			}
 
 			dom.content(heroStatusHost, statusBadges);
@@ -237,7 +243,7 @@ return view.extend({
 			lastRenderedMode = activeMode;
 
 			dom.content(modeBadgeHost, E('span', { 'class': 'sr-badge sr-badge-blue' },
-				naiveRpc.textNode(naiveRpc.modeLabels[activeMode] || activeMode)));
+				textNode(naiveRpc.modeLabels[activeMode] || activeMode)));
 
 			var pills = naiveRpc.modeOrder.map(function(key) {
 				var isCurrent = (activeMode === key);
@@ -248,10 +254,10 @@ return view.extend({
 					'click': ui.createHandlerFn(self, function() {
 						return naiveRpc.setMode(key).then(function(res) {
 							if (res && res.ok === false) {
-								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('切换分流模式失败：') + (res.error || ''))), 'warning');
+								ui.addNotification(null, E('p', {}, textNode(_('切换分流模式失败：') + (res.error || ''))), 'warning');
 								return;
 							}
-							ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('分流模式已切换为：') + (naiveRpc.modeLabels[key] || key))), 'info');
+							ui.addNotification(null, E('p', {}, textNode(_('分流模式已切换为：') + (naiveRpc.modeLabels[key] || key))), 'info');
 							scheduleStatusRefresh(1800);
 							return naiveRpc.status().then(function(newSt) {
 								if (!rootEl || !rootEl.isConnected) return;
@@ -259,7 +265,7 @@ return view.extend({
 								refreshAll(true);
 							}).catch(function() {});
 						}).catch(function(err) {
-							ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('切换分流模式失败：') + naiveRpc.errorMessage(err))), 'error');
+							ui.addNotification(null, E('p', {}, textNode(_('切换分流模式失败：') + naiveRpc.errorMessage(err))), 'error');
 						});
 					})
 				}, naiveRpc.modeShortLabels[key] || key);
@@ -393,7 +399,7 @@ return view.extend({
 				? currentState.active_node
 				: (uci.get('naive-uot', 'main', 'active_node') || '');
 			if (curActive === node.id) {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('当前已选中主节点：') + node.remark)), 'info');
+				ui.addNotification(null, E('p', {}, textNode(_('当前已选中主节点：') + node.remark)), 'info');
 				return;
 			}
 			isSwitchingNode = true;
@@ -415,7 +421,7 @@ return view.extend({
 					});
 				}
 			}).then(function() {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(isEnabled
+				ui.addNotification(null, E('p', {}, textNode(isEnabled
 					? (_('已切换主节点为「') + node.remark + _('」并重载代理服务。'))
 					: (_('已将「') + node.remark + _('」设为主节点（总开关关闭，未自动启动）。')))), 'info');
 				if (isEnabled) scheduleStatusRefresh(1800);
@@ -423,7 +429,7 @@ return view.extend({
 					currentState = newSt || {};
 				}).catch(function() {});
 			}).catch(function(err) {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('切换主节点失败：') + naiveRpc.errorMessage(err))), 'error');
+				ui.addNotification(null, E('p', {}, textNode(_('切换主节点失败：') + naiveRpc.errorMessage(err))), 'error');
 				uci.unload('naive-uot');
 				return uci.load('naive-uot').catch(function() {});
 			}).then(function() {
@@ -478,7 +484,7 @@ return view.extend({
 				}
 
 				var badges = [
-					E('span', { 'class': 'sr-node-name' }, naiveRpc.textNode(node.remark)),
+					E('span', { 'class': 'sr-node-name' }, textNode(node.remark)),
 					E('span', {
 						'class': 'sr-badge ' + (node.protocol === 'quic' ? 'sr-badge-amber' : 'sr-badge-blue')
 					}, node.protocol === 'quic' ? 'QUIC' : 'HTTPS'),
@@ -512,7 +518,7 @@ return view.extend({
 						E('span', { 'class': 'sr-radio' + (isActive ? ' is-active' : '') }),
 						E('div', { 'class': 'sr-node-info' }, [
 							E('div', { 'class': 'sr-node-title-line' }, badges),
-							E('div', { 'class': 'sr-node-endpoint' }, naiveRpc.textNode((node.server || '-') + ':' + node.port))
+							E('div', { 'class': 'sr-node-endpoint' }, textNode((node.server || '-') + ':' + node.port))
 						])
 					]),
 					E('div', { 'class': 'sr-row-right' }, [
@@ -539,16 +545,16 @@ return view.extend({
 			'click': ui.createHandlerFn(self, function() {
 				return naiveRpc.action('reload_rules').then(function(res) {
 					if (res && res.ok) {
-						ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('已热重载全部黑白名单规则（不断网）。'))), 'info');
+						ui.addNotification(null, E('p', {}, textNode(_('已热重载全部黑白名单规则（不断网）。'))), 'info');
 						return naiveRpc.status().then(function(newSt) {
 							if (!rootEl || !rootEl.isConnected) return;
 							currentState = newSt || {};
 							refreshAll(true);
 						}).catch(function() {});
 					}
-					ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('热重载失败：') + ((res && res.error) || _('服务未运行')))), 'warning');
+					ui.addNotification(null, E('p', {}, textNode(_('热重载失败：') + ((res && res.error) || _('服务未运行')))), 'warning');
 				}).catch(function(err) {
-					ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('热重载规则失败：') + naiveRpc.errorMessage(err))), 'error');
+					ui.addNotification(null, E('p', {}, textNode(_('热重载规则失败：') + naiveRpc.errorMessage(err))), 'error');
 				});
 			})
 		}, _('热重载规则'));
@@ -660,9 +666,9 @@ return view.extend({
 				E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' }, [
 					E('span', {}, _('内核版本')),
 					E('span', { 'class': 'sr-badge ' + (st.naive_exists ? 'sr-badge-green' : 'sr-badge-red') },
-						naiveRpc.textNode('naive: ' + (st.naive_version || _('未安装')))),
+						textNode('naive: ' + (st.naive_version || _('未安装')))),
 					E('span', { 'class': 'sr-badge sr-badge-neutral' },
-						naiveRpc.textNode('router: ' + (st.router_version || _('未安装'))))
+						textNode('router: ' + (st.router_version || _('未安装'))))
 				]),
 				E('div', { 'class': 'sr-row-right' }, [
 					E('a', {
@@ -738,13 +744,13 @@ return view.extend({
 						'click': ui.createHandlerFn(self, function() {
 							return naiveRpc.action('restart').then(function(res) {
 								if (res && res.ok === false) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('重启服务失败：') + (res.error || ''))), 'warning');
+									ui.addNotification(null, E('p', {}, textNode(_('重启服务失败：') + (res.error || ''))), 'warning');
 									return;
 								}
-								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('正在重启服务...'))), 'info');
+								ui.addNotification(null, E('p', {}, textNode(_('正在重启服务...'))), 'info');
 								scheduleStatusRefresh(1800);
 							}).catch(function(err) {
-								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('重启服务失败：') + naiveRpc.errorMessage(err))), 'error');
+								ui.addNotification(null, E('p', {}, textNode(_('重启服务失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('重启服务')),

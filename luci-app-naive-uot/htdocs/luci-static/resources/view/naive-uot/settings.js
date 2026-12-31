@@ -6,6 +6,12 @@
 'require ui';
 'require naive-uot.rpc as naiveRpc';
 
+var textNode = function(str) {
+	return (naiveRpc && typeof naiveRpc.textNode === 'function')
+		? naiveRpc.textNode(str)
+		: document.createTextNode(str == null ? '' : String(str));
+};
+
 return view.extend({
 	load: function() {
 		naiveRpc.ensureStyles();
@@ -171,13 +177,13 @@ return view.extend({
 			var badges = [
 				E('span', { 'class': 'sr-badge ' + (enabled ? 'sr-badge-green' : 'sr-badge-neutral') },
 					enabled ? _('总开关：已开启') : _('总开关：已关闭')),
-				E('span', { 'class': 'sr-badge sr-badge-blue' }, naiveRpc.textNode(proxyMode)),
+				E('span', { 'class': 'sr-badge sr-badge-blue' }, textNode(proxyMode)),
 				E('span', { 'class': 'sr-badge sr-badge-blue' },
-					naiveRpc.textNode(naiveRpc.modeShortLabels[routingMode] || routingMode)),
+					textNode(naiveRpc.modeShortLabels[routingMode] || routingMode)),
 				E('span', { 'class': 'sr-badge sr-badge-neutral' },
 					'DNS: ' + (dnsMode === 'fakeip' ? 'FakeIP' : 'Real-IP')),
 				E('span', { 'class': 'sr-badge ' + (effectiveUdp ? 'sr-badge-green' : 'sr-badge-neutral') },
-					naiveRpc.textNode(effectiveUdp ? ('UoT v' + uotVer) : _('UDP 关闭')))
+					textNode(effectiveUdp ? ('UoT v' + uotVer) : _('UDP 关闭')))
 			];
 			if (failover) {
 				badges.push(E('span', { 'class': 'sr-badge sr-badge-amber' }, _('主备故障转移')));
@@ -235,7 +241,7 @@ return view.extend({
 									document.body.removeChild(a);
 									setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('导出配置备份失败：') + naiveRpc.errorMessage(err))), 'error');
+									ui.addNotification(null, E('p', {}, textNode(_('导出配置备份失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('导出 UCI 配置备份')),
@@ -270,14 +276,14 @@ return view.extend({
 													return naiveRpc.backupImport(val).then(function(r) {
 														ui.hideModal();
 														if (r && r.ok) {
-															ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('配置恢复成功！'))), 'info');
+															ui.addNotification(null, E('p', {}, textNode(_('配置恢复成功！'))), 'info');
 															window.location.reload();
 														} else {
-															ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('配置恢复失败：') + ((r && r.error) || _('格式无效')))), 'error');
+															ui.addNotification(null, E('p', {}, textNode(_('配置恢复失败：') + ((r && r.error) || _('格式无效')))), 'error');
 														}
 													}).catch(function(err) {
 														ui.hideModal();
-														ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('配置恢复失败：') + naiveRpc.errorMessage(err))), 'error');
+														ui.addNotification(null, E('p', {}, textNode(_('配置恢复失败：') + naiveRpc.errorMessage(err))), 'error');
 													});
 												})
 											}, _('恢复并保存'))

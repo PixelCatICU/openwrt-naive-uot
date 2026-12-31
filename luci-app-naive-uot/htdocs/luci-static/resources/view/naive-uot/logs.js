@@ -4,6 +4,12 @@
 'require ui';
 'require naive-uot.rpc as naiveRpc';
 
+var textNode = function(str) {
+	return (naiveRpc && typeof naiveRpc.textNode === 'function')
+		? naiveRpc.textNode(str)
+		: document.createTextNode(str == null ? '' : String(str));
+};
+
 return view.extend({
 	load: function() {
 		naiveRpc.ensureStyles();
@@ -119,14 +125,14 @@ return view.extend({
 							'click': ui.createHandlerFn(self, function() {
 								return naiveRpc.clearLogs().then(function(r) {
 									if (r && r.ok === false) {
-										ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('清空日志失败：') + (r.error || ''))), 'warning');
+										ui.addNotification(null, E('p', {}, textNode(_('清空日志失败：') + (r.error || ''))), 'warning');
 										return;
 									}
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('日志文件已清空。'))), 'info');
+									ui.addNotification(null, E('p', {}, textNode(_('日志文件已清空。'))), 'info');
 									lastLogText = null;
 									return fetchLog(true);
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('清空日志失败：') + naiveRpc.errorMessage(err))), 'error');
+									ui.addNotification(null, E('p', {}, textNode(_('清空日志失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('清空日志'))

@@ -6,6 +6,12 @@
 'require ui';
 'require naive-uot.rpc as naiveRpc';
 
+var textNode = function(str) {
+	return (naiveRpc && typeof naiveRpc.textNode === 'function')
+		? naiveRpc.textNode(str)
+		: document.createTextNode(str == null ? '' : String(str));
+};
+
 return view.extend({
 	load: function() {
 		naiveRpc.ensureStyles();
@@ -43,14 +49,14 @@ return view.extend({
 							return naiveRpc.importNodes(text).then(function(res) {
 								ui.hideModal();
 								if (res && res.ok && res.imported > 0) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('成功导入 ') + res.imported + _(' 个节点！'))), 'info');
+									ui.addNotification(null, E('p', {}, textNode(_('成功导入 ') + res.imported + _(' 个节点！'))), 'info');
 									window.location.reload();
 								} else {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
+									ui.addNotification(null, E('p', {}, textNode((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
 								}
 							}).catch(function(err) {
 								ui.hideModal();
-								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('导入节点失败：') + naiveRpc.errorMessage(err))), 'error');
+								ui.addNotification(null, E('p', {}, textNode(_('导入节点失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('导入并保存'))
@@ -91,11 +97,11 @@ return view.extend({
 			var summaryBadges = [
 				E('span', { 'class': 'sr-badge sr-badge-neutral' }, String(nodeCount) + _(' 个节点')),
 				activeRemark
-					? E('span', { 'class': 'sr-badge sr-badge-blue' }, naiveRpc.textNode(_('主节点: ') + activeRemark))
+					? E('span', { 'class': 'sr-badge sr-badge-blue' }, textNode(_('主节点: ') + activeRemark))
 					: E('span', { 'class': 'sr-badge sr-badge-amber' }, _('未选择主节点'))
 			];
 			if (backupRemark) {
-				summaryBadges.push(E('span', { 'class': 'sr-badge sr-badge-amber' }, naiveRpc.textNode(_('备用: ') + backupRemark)));
+				summaryBadges.push(E('span', { 'class': 'sr-badge sr-badge-amber' }, textNode(_('备用: ') + backupRemark)));
 			}
 			dom.content(summaryHost, summaryBadges);
 		};
@@ -129,7 +135,7 @@ return view.extend({
 		s.anonymous = true;
 		s.nodescriptions = true;
 		s.modaltitle = function(section_id) {
-			return naiveRpc.textNode(_('编辑节点: ') + (uci.get('naive-uot', section_id, 'remark') || section_id));
+			return textNode(_('编辑节点: ') + (uci.get('naive-uot', section_id, 'remark') || section_id));
 		};
 		s.handleRemove = function(section_id, ev) {
 			if (getActiveSec() === section_id) {
@@ -246,7 +252,7 @@ return view.extend({
 		o.inputstyle = 'action';
 		o.onclick = function(ev, sec) {
 			if (sec === getActiveSec()) {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('当前节点已是主节点。'))), 'info');
+				ui.addNotification(null, E('p', {}, textNode(_('当前节点已是主节点。'))), 'info');
 				return;
 			}
 			uci.set('naive-uot', 'main', 'active_node', sec);
@@ -265,10 +271,10 @@ return view.extend({
 					});
 				}
 			}).then(function() {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(isEnabled ? _('已切换活跃主节点并重载服务。') : _('已设为主节点（总开关关闭，未自动启动）。'))), 'info');
+				ui.addNotification(null, E('p', {}, textNode(isEnabled ? _('已切换活跃主节点并重载服务。') : _('已设为主节点（总开关关闭，未自动启动）。'))), 'info');
 				window.location.reload();
 			}).catch(function(err) {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('切换主节点失败：') + naiveRpc.errorMessage(err))), 'error');
+				ui.addNotification(null, E('p', {}, textNode(_('切换主节点失败：') + naiveRpc.errorMessage(err))), 'error');
 				uci.unload('naive-uot');
 				return uci.load('naive-uot').then(renderSummary).catch(function() {});
 			});
@@ -287,7 +293,7 @@ return view.extend({
 		};
 		o.onclick = function(ev, sec) {
 			if (sec === getActiveSec()) {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('当前节点已是主节点，请选择其他节点作为备用节点。'))), 'warning');
+				ui.addNotification(null, E('p', {}, textNode(_('当前节点已是主节点，请选择其他节点作为备用节点。'))), 'warning');
 				return;
 			}
 			var nextBackup = (getBackupSec() === sec) ? '' : sec;
@@ -305,10 +311,10 @@ return view.extend({
 					});
 				}
 			}).then(function() {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(nextBackup ? _('已设为故障转移备用节点。') : _('已取消备用节点设置。'))), 'info');
+				ui.addNotification(null, E('p', {}, textNode(nextBackup ? _('已设为故障转移备用节点。') : _('已取消备用节点设置。'))), 'info');
 				window.location.reload();
 			}).catch(function(err) {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('更新备用节点失败：') + naiveRpc.errorMessage(err))), 'error');
+				ui.addNotification(null, E('p', {}, textNode(_('更新备用节点失败：') + naiveRpc.errorMessage(err))), 'error');
 				uci.unload('naive-uot');
 				return uci.load('naive-uot').then(renderSummary).catch(function() {});
 			});
@@ -339,7 +345,7 @@ return view.extend({
 						btn.classList.add('sr-lat-red');
 						setBtnLabel(btn, _('超时'));
 					}
-					ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('节点测速失败：') + ((res && res.detail) || 'timeout'))), 'warning');
+					ui.addNotification(null, E('p', {}, textNode(_('节点测速失败：') + ((res && res.detail) || 'timeout'))), 'warning');
 				}
 			}).catch(function(err) {
 				if (btn) {
@@ -348,7 +354,7 @@ return view.extend({
 					btn.classList.add('sr-lat-red');
 					setBtnLabel(btn, _('超时'));
 				}
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('节点测速请求失败：') + naiveRpc.errorMessage(err))), 'error');
+				ui.addNotification(null, E('p', {}, textNode(_('节点测速请求失败：') + naiveRpc.errorMessage(err))), 'error');
 			});
 		};
 
@@ -397,13 +403,13 @@ return view.extend({
 							}
 							return naiveRpc.importNodes(text).then(function(res) {
 								if (res && res.ok && res.imported > 0) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('成功导入 ') + res.imported + _(' 个节点！'))), 'info');
+									ui.addNotification(null, E('p', {}, textNode(_('成功导入 ') + res.imported + _(' 个节点！'))), 'info');
 									window.location.reload();
 								} else {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
+									ui.addNotification(null, E('p', {}, textNode((res && res.error) || _('未能解析出有效节点，请检查链接或 JSON 格式。'))), 'warning');
 								}
 							}).catch(function(err) {
-								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('导入节点失败：') + naiveRpc.errorMessage(err))), 'error');
+								ui.addNotification(null, E('p', {}, textNode(_('导入节点失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('导入并保存')),

@@ -6,6 +6,12 @@
 'require ui';
 'require naive-uot.rpc as naiveRpc';
 
+var textNode = function(str) {
+	return (naiveRpc && typeof naiveRpc.textNode === 'function')
+		? naiveRpc.textNode(str)
+		: document.createTextNode(str == null ? '' : String(str));
+};
+
 return view.extend({
 	load: function() {
 		naiveRpc.ensureStyles();
@@ -53,7 +59,7 @@ return view.extend({
 
 		var warnUnsavedUrlChanges = function() {
 			var notify = function() {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('提示：检测到有未保存的订阅 URL 更改，本次更新将使用已保存的 URL；如需生效新 URL，请先点击页面底部「保存并应用」。'))), 'warning');
+				ui.addNotification(null, E('p', {}, textNode(_('提示：检测到有未保存的订阅 URL 更改，本次更新将使用已保存的 URL；如需生效新 URL，请先点击页面底部「保存并应用」。'))), 'warning');
 			};
 			if (hasUnsavedRuleFormEdits()) {
 				notify();
@@ -70,7 +76,7 @@ return view.extend({
 			return naiveRpc.status().then(function(newSt) {
 				renderRuleTable((newSt && newSt.rules_meta) || {});
 			}).catch(function(err) {
-				ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('刷新规则状态失败：') + naiveRpc.errorMessage(err))), 'error');
+				ui.addNotification(null, E('p', {}, textNode(_('刷新规则状态失败：') + naiveRpc.errorMessage(err))), 'error');
 			});
 		};
 
@@ -84,7 +90,7 @@ return view.extend({
 				return E('div', { 'class': 'sr-row' }, [
 					E('div', { 'style': 'min-width:0;flex:1 1 auto;' }, [
 						E('div', { 'class': 'sr-row-label' }, def.label),
-						E('div', { 'class': 'sr-row-sub' }, naiveRpc.textNode(_('上次更新: ') + (info.updated || 'never')))
+						E('div', { 'class': 'sr-row-sub' }, textNode(_('上次更新: ') + (info.updated || 'never')))
 					]),
 					E('div', { 'class': 'sr-row-right' }, [
 						E('span', {
@@ -97,12 +103,12 @@ return view.extend({
 								warnUnsavedUrlChanges();
 								return naiveRpc.update('rule', def.key).then(function(r) {
 									if (r && r.ok === false) {
-										ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('触发更新失败：') + (r.error || ''))), 'warning');
+										ui.addNotification(null, E('p', {}, textNode(_('触发更新失败：') + (r.error || ''))), 'warning');
 										return;
 									}
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('已触发更新：') + def.label + _('，完成后自动热重载不断网。'))), 'info');
+									ui.addNotification(null, E('p', {}, textNode(_('已触发更新：') + def.label + _('，完成后自动热重载不断网。'))), 'info');
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('触发更新失败：') + naiveRpc.errorMessage(err))), 'error');
+									ui.addNotification(null, E('p', {}, textNode(_('触发更新失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('立即更新')),
@@ -113,12 +119,12 @@ return view.extend({
 							'click': ui.createHandlerFn(self, function() {
 								return naiveRpc.update('rollback_rule', def.key).then(function(r) {
 									if (r && r.ok) {
-										ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('已回滚上一版规则并热重载。'))), 'info');
+										ui.addNotification(null, E('p', {}, textNode(_('已回滚上一版规则并热重载。'))), 'info');
 										return refreshRuleMeta();
 									}
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode((r && r.error) || _('没有可回滚的备份。'))), 'warning');
+									ui.addNotification(null, E('p', {}, textNode((r && r.error) || _('没有可回滚的备份。'))), 'warning');
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('规则回滚失败：') + naiveRpc.errorMessage(err))), 'error');
+									ui.addNotification(null, E('p', {}, textNode(_('规则回滚失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('回滚'))
@@ -237,12 +243,12 @@ return view.extend({
 								warnUnsavedUrlChanges();
 								return naiveRpc.update('rules', '').then(function(r) {
 									if (r && r.ok === false) {
-										ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('启动批量更新失败：') + (r.error || ''))), 'warning');
+										ui.addNotification(null, E('p', {}, textNode(_('启动批量更新失败：') + (r.error || ''))), 'warning');
 										return;
 									}
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('已启动全部已启用白名单/黑名单的批量更新（可在“自动更新”或“日志”页查看进度）。'))), 'info');
+									ui.addNotification(null, E('p', {}, textNode(_('已启动全部已启用白名单/黑名单的批量更新（可在“自动更新”或“日志”页查看进度）。'))), 'info');
 								}).catch(function(err) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('启动批量更新失败：') + naiveRpc.errorMessage(err))), 'error');
+									ui.addNotification(null, E('p', {}, textNode(_('启动批量更新失败：') + naiveRpc.errorMessage(err))), 'error');
 								});
 							})
 						}, _('一键更新全部黑白名单'))
@@ -278,12 +284,12 @@ return view.extend({
 						'click': ui.createHandlerFn(self, function() {
 							return naiveRpc.saveCustomRules(taDirect.value, taProxy.value, taBlock.value).then(function(r) {
 								if (r && r.ok) {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('本地黑白名单已保存并热重载生效！'))), 'info');
+									ui.addNotification(null, E('p', {}, textNode(_('本地黑白名单已保存并热重载生效！'))), 'info');
 								} else {
-									ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('保存本地黑白名单失败：') + ((r && r.error) || ''))), 'warning');
+									ui.addNotification(null, E('p', {}, textNode(_('保存本地黑白名单失败：') + ((r && r.error) || ''))), 'warning');
 								}
 							}).catch(function(err) {
-								ui.addNotification(null, E('p', {}, naiveRpc.textNode(_('保存本地黑白名单失败：') + naiveRpc.errorMessage(err))), 'error');
+								ui.addNotification(null, E('p', {}, textNode(_('保存本地黑白名单失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('保存本地黑白名单并热重载'))
