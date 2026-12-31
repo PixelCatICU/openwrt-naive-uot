@@ -705,7 +705,7 @@ EOF
 						printf '{"log":"%s"}\n' "$(json_esc "$txt")"
 						;;
 					*)
-						txt="$(logread -e 'naive-router|naive-uot' 2>/dev/null | tail -n 200 || echo 'No router logs yet.')"
+						txt="$(logread 2>/dev/null | grep -E 'naive-router|naive-uot' | tail -n 200 || true)"
 						printf '{"log":"%s"}\n' "$(json_esc "$txt")"
 						;;
 				esac
