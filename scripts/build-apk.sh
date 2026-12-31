@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-VERSION="${VERSION:-1.2.5-1}"
+VERSION="${VERSION:-1.2.6-1}"
 APK_BIN="${APK_BIN:-$(command -v apk || echo /tmp/apk-tools-host/bin/apk)}"
 SKIP_BUILD="${SKIP_BUILD:-1}"
 
