@@ -154,6 +154,28 @@ return baseclass.extend({
 		return (i === 0 ? n.toFixed(0) : n.toFixed(2)) + ' ' + units[i];
 	},
 
+	formatSpeedParts: function(bytesPerSec) {
+		var n = Math.max(0, Number(bytesPerSec) || 0);
+		if (n < 1024 * 1024) {
+			var kb = n / 1024;
+			return {
+				value: kb < 100 ? kb.toFixed(2) : kb.toFixed(1),
+				unit: 'KB/s'
+			};
+		}
+		if (n < 1024 * 1024 * 1024) {
+			var mb = n / (1024 * 1024);
+			return {
+				value: mb < 100 ? mb.toFixed(2) : mb.toFixed(1),
+				unit: 'MB/s'
+			};
+		}
+		return {
+			value: (n / (1024 * 1024 * 1024)).toFixed(2),
+			unit: 'GB/s'
+		};
+	},
+
 	formatDuration: function(secs) {
 		var s = Math.max(0, Math.floor(Number(secs) || 0));
 		var d = Math.floor(s / 86400);

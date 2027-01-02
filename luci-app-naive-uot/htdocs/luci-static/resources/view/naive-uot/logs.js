@@ -106,13 +106,25 @@ return view.extend({
 		return E('div', { 'class': 'cbi-map sr-page' }, [
 			E('div', { 'class': 'sr-header' }, [
 				E('div', {}, [
-					E('h2', { 'class': 'sr-header-title' }, _('实时运行日志与诊断')),
+					E('h2', { 'class': 'sr-header-title' }, [
+						E('span', { 'class': 'sr-header-title-mono' }, 'NAIVE UOT'),
+						E('span', { 'class': 'sr-badge sr-badge-blue' }, 'LOGS')
+					]),
 					E('div', { 'class': 'sr-header-sub' }, _('查看 Rust 路由、Naive 内核与自动更新实时输出'))
 				]),
-				E('span', { 'class': 'sr-badge sr-badge-green' }, _('实时刷新 · 3s'))
+				E('span', { 'class': 'sr-badge sr-badge-green' }, [
+					E('span', { 'class': 'sr-dot sr-dot-sm is-green' }),
+					textNode('LIVE · 3s')
+				])
+			]),
+			E('div', { 'class': 'sr-section-bar' }, [
+				E('span', { 'class': 'sr-section-title' }, [
+					E('span', { 'class': 'sr-idx' }, '[01]'),
+					E('span', {}, _('实时运行日志与诊断'))
+				])
 			]),
 			E('div', { 'class': 'sr-card' }, [
-				E('div', { 'class': 'sr-row' }, [
+				E('div', { 'class': 'sr-row sr-row-head' }, [
 					E('div', { 'class': 'sr-seg', 'role': 'tablist' }, [
 						mkTab('router', _('Rust 路由与系统日志')),
 						mkTab('naive', _('Naive 内核日志')),

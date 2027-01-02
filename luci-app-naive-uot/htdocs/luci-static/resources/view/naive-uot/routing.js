@@ -41,9 +41,31 @@ return view.extend({
 		];
 
 		var tableHost = E('div');
-		var totalRulesBadge = E('span', { 'class': 'sr-badge sr-badge-blue' });
+		var rulesSummaryHost = E('div', { 'class': 'sr-inset-strip' });
 		var renderRuleTable;
 		var trackedRuleOpts = [];
+
+		var formatNum = function(n) {
+			return String(Math.max(0, Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+		};
+
+		var mkLedBars = function(lines) {
+			var n = Number(lines) || 0;
+			var lit = 0;
+			if (n > 100000) lit = 6;
+			else if (n > 20000) lit = 5;
+			else if (n > 5000) lit = 4;
+			else if (n > 500) lit = 3;
+			else if (n > 50) lit = 2;
+			else if (n > 0) lit = 1;
+			var ticks = [];
+			for (var i = 0; i < 6; i++) {
+				ticks.push(E('span', {
+					'class': 'sr-led-tick' + (i < lit ? ' is-on-green' : '')
+				}));
+			}
+			return E('span', { 'class': 'sr-led-bars', 'aria-hidden': 'true' }, ticks);
+		};
 
 		var hasUnsavedRuleFormEdits = function() {
 			for (var i = 0; i < trackedRuleOpts.length; i++) {
@@ -82,20 +104,27 @@ return view.extend({
 
 		renderRuleTable = function(meta) {
 			var total = 0;
+			var activeCount = 0;
+			var backupCount = 0;
 			var rows = ruleDefs.map(function(def) {
 				var info = meta[def.key] || { lines: 0, updated: 'never', has_backup: false };
 				var lines = Number(info.lines) || 0;
 				total += lines;
+				if (lines > 0) activeCount++;
+				if (info.has_backup) backupCount++;
 
 				return E('div', { 'class': 'sr-row' }, [
 					E('div', { 'style': 'min-width:0;flex:1 1 auto;' }, [
 						E('div', { 'class': 'sr-row-label' }, def.label),
-						E('div', { 'class': 'sr-row-sub' }, textNode(_('上次更新: ') + (info.updated || 'never')))
+						E('div', { 'class': 'sr-row-sub sr-mono' }, textNode(_('上次更新: ') + (info.updated || 'never')))
 					]),
 					E('div', { 'class': 'sr-row-right' }, [
-						E('span', {
-							'class': 'sr-badge ' + (lines > 0 ? 'sr-badge-green' : 'sr-badge-neutral')
-						}, String(lines) + _(' 条')),
+						E('span', { 'class': 'sr-node-lat-group' }, [
+							mkLedBars(lines),
+							E('span', {
+								'class': 'sr-badge ' + (lines > 0 ? 'sr-badge-green' : 'sr-badge-neutral')
+							}, formatNum(lines) + _(' 条'))
+						]),
 						E('button', {
 							'type': 'button',
 							'class': 'sr-btn sr-btn-primary sr-btn-sm',
@@ -132,7 +161,22 @@ return view.extend({
 				]);
 			});
 
-			totalRulesBadge.textContent = _('合计 ') + String(total) + _(' 条');
+			rulesSummaryHost.className = 'sr-inset-strip' + (total > 0 ? ' is-connected' : '');
+			dom.content(rulesSummaryHost, [
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-dot sr-dot-sm ' + (total > 0 ? 'is-green' : '') }),
+					E('span', { 'class': 'sr-inset-k' }, _('规则总量')),
+					E('span', { 'class': 'sr-inset-v' }, formatNum(total) + _(' 条'))
+				]),
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-inset-k' }, _('已载入列表')),
+					E('span', { 'class': 'sr-inset-v' }, activeCount + ' / ' + ruleDefs.length)
+				]),
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-inset-k' }, _('可回滚备份')),
+					E('span', { 'class': 'sr-inset-v' }, String(backupCount))
+				])
+			]);
 			dom.content(tableHost, rows);
 		};
 
@@ -224,11 +268,38 @@ return view.extend({
 		return m.render().then(function(mapEl) {
 			mapEl.classList.add('sr-page');
 
+			var topHeader = E('div', { 'class': 'sr-header' }, [
+				E('div', {}, [
+					E('h2', { 'class': 'sr-header-title' }, [
+						E('span', { 'class': 'sr-header-title-mono' }, 'NAIVE UOT'),
+						E('span', { 'class': 'sr-badge sr-badge-blue' }, 'ROUTING')
+					]),
+					E('div', { 'class': 'sr-header-sub' },
+						_('优先级链：① 代理节点防环路与局域网段 → ② 局域网设备 ACL → ③ 屏蔽/广告黑名单 → ④ 直连白名单 → ⑤ 代理黑名单 → ⑥ 主分流模式。'))
+				])
+			]);
+
+			var oldH2 = mapEl.querySelector(':scope > h2');
+			var oldDescr = mapEl.querySelector(':scope > .cbi-map-descr');
+			if (oldH2) oldH2.parentNode.replaceChild(topHeader, oldH2);
+			else mapEl.insertBefore(topHeader, mapEl.firstChild);
+			if (oldDescr) oldDescr.parentNode.removeChild(oldDescr);
+
+			var sections = mapEl.querySelectorAll(':scope > .cbi-section');
+			var sectionIdxLabels = ['[02]', '[03]', '[04]'];
+			for (var si = 0; si < sectionIdxLabels.length && si < sections.length; si++) {
+				var secTitle = sections[si].querySelector(':scope > h3, :scope > legend');
+				if (secTitle && !secTitle.querySelector('.sr-idx')) {
+					secTitle.insertBefore(textNode(' '), secTitle.firstChild);
+					secTitle.insertBefore(E('span', { 'class': 'sr-idx' }, sectionIdxLabels[si]), secTitle.firstChild);
+				}
+			}
+
 			var listCard = E('div', { 'class': 'sr-card' }, [
-				E('div', { 'class': 'sr-row', 'style': 'background:var(--sr-card-alt);' }, [
+				E('div', { 'class': 'sr-row sr-row-head' }, [
 					E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' }, [
-						E('span', {}, _('远程黑白名单状态与独立更新')),
-						totalRulesBadge
+						E('span', { 'class': 'sr-idx' }, '[01]'),
+						E('span', {}, _('远程黑白名单状态与独立更新'))
 					]),
 					E('div', { 'class': 'sr-row-right' }, [
 						E('button', {
@@ -254,11 +325,15 @@ return view.extend({
 						}, _('一键更新全部黑白名单'))
 					])
 				]),
+				E('div', { 'class': 'sr-card-pad', 'style': 'border-bottom:1px solid var(--sr-hairline);' }, [
+					rulesSummaryHost
+				]),
 				tableHost
 			]);
 
 			var customCard = E('div', { 'class': 'sr-card sr-card-pad' }, [
 				E('div', { 'class': 'sr-row-label', 'style': 'margin-bottom:10px;' }, [
+					E('span', { 'class': 'sr-idx' }, '[05]'),
 					E('span', {}, _('本地手动白名单 / 黑名单')),
 					E('span', { 'class': 'sr-badge sr-badge-green' }, _('保存后热重载，不断网'))
 				]),
@@ -296,7 +371,7 @@ return view.extend({
 				])
 			]);
 
-			mapEl.insertBefore(listCard, mapEl.children[2] || null);
+			mapEl.insertBefore(listCard, sections[0] || null);
 			mapEl.appendChild(customCard);
 			return mapEl;
 		});

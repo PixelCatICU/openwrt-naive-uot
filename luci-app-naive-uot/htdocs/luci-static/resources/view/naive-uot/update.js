@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require dom';
 'require form';
 'require uci';
 'require poll';
@@ -44,7 +45,33 @@ return view.extend({
 		}, textNode(st.router_version || _('未安装')));
 		var vPkgBadge = E('span', {
 			'class': 'sr-badge sr-badge-neutral'
-		}, _('v1.2.7 · 点击“检查最新版本”获取远端版本'));
+		}, _('v1.2.8 · 点击“检查最新版本”获取远端版本'));
+		var verStripHost = E('div', { 'class': 'sr-inset-strip' });
+		var lastNaiveOk = !!st.naive_exists;
+		var lastRouterOk = isValidVersion(st.router_version);
+		var lastPkgText = 'v1.2.8';
+
+		var renderVerStrip = function() {
+			verStripHost.className = 'sr-inset-strip' + ((lastNaiveOk && lastRouterOk) ? ' is-connected' : ' is-amber');
+			dom.content(verStripHost, [
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-dot sr-dot-sm ' + (lastNaiveOk ? 'is-green' : 'is-red') }),
+					E('span', { 'class': 'sr-inset-k' }, 'NAIVE'),
+					E('span', { 'class': 'sr-inset-v' }, textNode(lastNaiveVer || _('未安装')))
+				]),
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-dot sr-dot-sm ' + (lastRouterOk ? 'is-green' : 'is-red') }),
+					E('span', { 'class': 'sr-inset-k' }, 'ROUTER'),
+					E('span', { 'class': 'sr-inset-v' }, textNode(lastRouterVer || _('未安装')))
+				]),
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-dot sr-dot-sm is-green' }),
+					E('span', { 'class': 'sr-inset-k' }, 'PKG'),
+					E('span', { 'class': 'sr-inset-v' }, textNode(lastPkgText))
+				])
+			]);
+		};
+		renderVerStrip();
 
 		var logPre = E('pre', {
 			'class': 'sr-log-box'
@@ -82,13 +109,17 @@ return view.extend({
 								if (!logPre.isConnected || !newSt) return;
 								if ((newSt.naive_version || '') !== lastNaiveVer) {
 									lastNaiveVer = newSt.naive_version || '';
+									lastNaiveOk = !!newSt.naive_exists;
 									vNaiveBadge.className = 'sr-badge ' + (newSt.naive_exists ? 'sr-badge-green' : 'sr-badge-red');
 									vNaiveBadge.textContent = newSt.naive_version || _('未安装');
+									renderVerStrip();
 								}
 								if ((newSt.router_version || '') !== lastRouterVer) {
 									lastRouterVer = newSt.router_version || '';
-									vRouterBadge.className = 'sr-badge ' + (isValidVersion(newSt.router_version) ? 'sr-badge-blue' : 'sr-badge-red');
+									lastRouterOk = isValidVersion(newSt.router_version);
+									vRouterBadge.className = 'sr-badge ' + (lastRouterOk ? 'sr-badge-blue' : 'sr-badge-red');
 									vRouterBadge.textContent = newSt.router_version || _('未安装');
+									renderVerStrip();
 								}
 							}).catch(function() {});
 						}
@@ -176,9 +207,38 @@ return view.extend({
 				});
 			};
 
+			var topHeader = E('div', { 'class': 'sr-header' }, [
+				E('div', {}, [
+					E('h2', { 'class': 'sr-header-title' }, [
+						E('span', { 'class': 'sr-header-title-mono' }, 'NAIVE UOT'),
+						E('span', { 'class': 'sr-badge sr-badge-blue' }, 'UPDATE')
+					]),
+					E('div', { 'class': 'sr-header-sub' },
+						_('支持一键或按 Cron 计划自动更新 klzgrad/naiveproxy 内核（含 Flash 空间保护与失败自动回滚）、全部白/黑名单规则集，以及插件本体（自动适配 opkg .ipk 与 OpenWrt 25.x apk）。'))
+				])
+			]);
+
+			var oldH2 = mapEl.querySelector(':scope > h2');
+			var oldDescr = mapEl.querySelector(':scope > .cbi-map-descr');
+			if (oldH2) oldH2.parentNode.replaceChild(topHeader, oldH2);
+			else mapEl.insertBefore(topHeader, mapEl.firstChild);
+			if (oldDescr) oldDescr.parentNode.removeChild(oldDescr);
+
+			var firstSection = mapEl.querySelector(':scope > .cbi-section');
+			if (firstSection) {
+				var secTitle = firstSection.querySelector(':scope > h3, :scope > legend');
+				if (secTitle && !secTitle.querySelector('.sr-idx')) {
+					secTitle.insertBefore(textNode(' '), secTitle.firstChild);
+					secTitle.insertBefore(E('span', { 'class': 'sr-idx' }, '[02]'), secTitle.firstChild);
+				}
+			}
+
 			var actionPanel = E('div', { 'class': 'sr-card' }, [
-				E('div', { 'class': 'sr-row', 'style': 'background:var(--sr-card-alt);' }, [
-					E('div', { 'class': 'sr-row-label' }, _('当前版本与手动立即更新')),
+				E('div', { 'class': 'sr-row sr-row-head' }, [
+					E('div', { 'class': 'sr-row-label' }, [
+						E('span', { 'class': 'sr-idx' }, '[01]'),
+						E('span', {}, _('当前版本与手动立即更新'))
+					]),
 					E('button', {
 						'type': 'button',
 						'class': 'sr-btn sr-btn-ghost sr-btn-sm',
@@ -191,17 +251,24 @@ return view.extend({
 								}
 								lastNaiveVer = v.naive_local || '';
 								lastRouterVer = v.router_local || '';
-								vNaiveBadge.className = 'sr-badge ' + (isValidVersion(v.naive_local) ? 'sr-badge-green' : 'sr-badge-red');
+								lastNaiveOk = isValidVersion(v.naive_local);
+								lastRouterOk = isValidVersion(v.router_local);
+								lastPkgText = 'v' + (v.pkg_local || '1.2.8');
+								vNaiveBadge.className = 'sr-badge ' + (lastNaiveOk ? 'sr-badge-green' : 'sr-badge-red');
 								vNaiveBadge.textContent = (v.naive_local || '-') + '  →  ' + _('最新: ') + (v.naive_latest || 'unknown');
-								vRouterBadge.className = 'sr-badge ' + (isValidVersion(v.router_local) ? 'sr-badge-blue' : 'sr-badge-red');
+								vRouterBadge.className = 'sr-badge ' + (lastRouterOk ? 'sr-badge-blue' : 'sr-badge-red');
 								vRouterBadge.textContent = v.router_local || '-';
 								vPkgBadge.className = 'sr-badge sr-badge-blue';
-								vPkgBadge.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.2.7') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
+								vPkgBadge.textContent = _('架构: ') + (v.arch || '-') + '  |  v' + (v.pkg_local || '1.2.8') + '  →  ' + _('最新: ') + (v.pkg_latest || 'unknown');
+								renderVerStrip();
 							}).catch(function(err) {
 								ui.addNotification(null, E('p', {}, textNode(_('版本检查失败：') + naiveRpc.errorMessage(err))), 'error');
 							});
 						})
 					}, _('检查最新版本'))
+				]),
+				E('div', { 'class': 'sr-card-pad', 'style': 'border-bottom:1px solid var(--sr-hairline);' }, [
+					verStripHost
 				]),
 				E('div', { 'class': 'sr-row' }, [
 					E('div', { 'class': 'sr-row-label' }, _('klzgrad/naiveproxy 内核')),
@@ -243,14 +310,20 @@ return view.extend({
 			]);
 
 			var logSection = E('div', { 'class': 'sr-card' }, [
-				E('div', { 'class': 'sr-row', 'style': 'background:var(--sr-card-alt);' }, [
-					E('div', { 'class': 'sr-row-label' }, _('实时更新进度日志')),
-					E('span', { 'class': 'sr-badge sr-badge-green' }, _('实时刷新 · 3s'))
+				E('div', { 'class': 'sr-row sr-row-head' }, [
+					E('div', { 'class': 'sr-row-label' }, [
+						E('span', { 'class': 'sr-idx' }, '[03]'),
+						E('span', {}, _('实时更新进度日志'))
+					]),
+					E('span', { 'class': 'sr-badge sr-badge-green' }, [
+						E('span', { 'class': 'sr-dot sr-dot-sm is-green' }),
+						textNode('LIVE · 3s')
+					])
 				]),
 				E('div', { 'class': 'sr-card-pad' }, [logPre])
 			]);
 
-			mapEl.insertBefore(actionPanel, mapEl.children[2] || null);
+			mapEl.insertBefore(actionPanel, firstSection || null);
 			mapEl.appendChild(logSection);
 			return mapEl;
 		});

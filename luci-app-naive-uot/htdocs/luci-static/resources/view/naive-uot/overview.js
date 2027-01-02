@@ -89,10 +89,128 @@ return view.extend({
 			}
 		};
 
+		// Rolling throughput history for U60 dot-matrix LED sparkline (32 cols x 8 rows)
+		var MATRIX_COLS = 32;
+		var MATRIX_ROWS = 8;
+		var speedSamples = [];
+		for (var si = 0; si < MATRIX_COLS; si++) {
+			speedSamples.push({ down: 0, up: 0 });
+		}
+		var prevTraffic = null;
+		var lastDownParts = { value: '0.00', unit: 'KB/s' };
+		var lastUpParts = { value: '0.00', unit: 'KB/s' };
+
+		var mkLedBars = function(litCount, toneClass) {
+			var ticks = [];
+			for (var bi = 0; bi < 6; bi++) {
+				ticks.push(E('span', {
+					'class': 'sr-led-tick' + (bi < litCount ? (' is-on-' + toneClass) : '')
+				}));
+			}
+			return E('span', { 'class': 'sr-led-bars', 'aria-hidden': 'true' }, ticks);
+		};
+
+		var latencyToLed = function(ok, ms) {
+			if (!ok) return { lit: 1, tone: 'red' };
+			var n = Number(ms);
+			if (!isFinite(n) || n < 0) return { lit: 1, tone: 'red' };
+			if (n < 80) return { lit: 6, tone: 'green' };
+			if (n < 150) return { lit: 5, tone: 'green' };
+			if (n < 350) return { lit: 3, tone: 'amber' };
+			return { lit: 2, tone: 'red' };
+		};
+
+		var svgNS = 'http://www.w3.org/2000/svg';
+		var matrixSvg = document.createElementNS(svgNS, 'svg');
+		matrixSvg.setAttribute('viewBox', '0 0 ' + (MATRIX_COLS * 12) + ' ' + (MATRIX_ROWS * 8));
+		matrixSvg.setAttribute('class', 'sr-matrix-svg');
+		matrixSvg.setAttribute('role', 'img');
+		matrixSvg.setAttribute('aria-label', _('实时上下行速率点阵图'));
+		var matrixCells = [];
+		for (var mc = 0; mc < MATRIX_COLS; mc++) {
+			var colCells = [];
+			for (var mr = 0; mr < MATRIX_ROWS; mr++) {
+				var rect = document.createElementNS(svgNS, 'rect');
+				rect.setAttribute('x', String(mc * 12 + 1));
+				rect.setAttribute('y', String((MATRIX_ROWS - 1 - mr) * 8 + 1));
+				rect.setAttribute('width', '9');
+				rect.setAttribute('height', '5');
+				rect.setAttribute('rx', '1');
+				rect.setAttribute('class', 'sr-matrix-dot');
+				matrixSvg.appendChild(rect);
+				colCells.push(rect);
+			}
+			matrixCells.push(colCells);
+		}
+
+		var renderMatrix = function() {
+			var peak = 64 * 1024;
+			for (var i = 0; i < speedSamples.length; i++) {
+				if (speedSamples[i].down > peak) peak = speedSamples[i].down;
+				if (speedSamples[i].up > peak) peak = speedSamples[i].up;
+			}
+			for (var c = 0; c < MATRIX_COLS; c++) {
+				var s = speedSamples[c];
+				var dLvl = s.down > 0 ? Math.max(1, Math.min(MATRIX_ROWS, Math.round((s.down / peak) * MATRIX_ROWS))) : 0;
+				var uLvl = s.up > 0 ? Math.max(1, Math.min(MATRIX_ROWS, Math.round((s.up / peak) * MATRIX_ROWS))) : 0;
+				for (var r = 0; r < MATRIX_ROWS; r++) {
+					var cls = 'sr-matrix-dot';
+					if (uLvl > 0 && r === uLvl - 1) {
+						cls = 'sr-matrix-dot is-up-dot';
+					} else if (dLvl > 0 && r === dLvl - 1) {
+						cls = 'sr-matrix-dot is-down-peak';
+					} else if (r < dLvl - 1) {
+						cls = 'sr-matrix-dot is-down-dim';
+					}
+					if (matrixCells[c][r].getAttribute('class') !== cls) {
+						matrixCells[c][r].setAttribute('class', cls);
+					}
+				}
+			}
+		};
+
+		var recordTrafficSample = function(api, running) {
+			if (!running) {
+				prevTraffic = null;
+				lastDownParts = { value: '0.00', unit: 'KB/s' };
+				lastUpParts = { value: '0.00', unit: 'KB/s' };
+				speedSamples.push({ down: 0, up: 0 });
+				if (speedSamples.length > MATRIX_COLS) speedSamples.shift();
+				return;
+			}
+			var now = Date.now();
+			var tx = Math.max(0, Number(api.tx_bytes) || 0);
+			var rx = Math.max(0, Number(api.rx_bytes) || 0);
+			if (!prevTraffic) {
+				prevTraffic = { ts: now, tx: tx, rx: rx };
+				return;
+			}
+			var dt = (now - prevTraffic.ts) / 1000;
+			if (dt < 0.8) return;
+			var dTx = tx >= prevTraffic.tx ? (tx - prevTraffic.tx) / dt : 0;
+			var dRx = rx >= prevTraffic.rx ? (rx - prevTraffic.rx) / dt : 0;
+			prevTraffic = { ts: now, tx: tx, rx: rx };
+			var sp = (naiveRpc && typeof naiveRpc.formatSpeedParts === 'function')
+				? naiveRpc.formatSpeedParts
+				: function(bps) {
+					var kb = Math.max(0, Number(bps) || 0) / 1024;
+					return { value: kb < 100 ? kb.toFixed(2) : kb.toFixed(1), unit: 'KB/s' };
+				};
+			lastDownParts = sp(dRx);
+			lastUpParts = sp(dTx);
+			speedSamples.push({ down: dRx, up: dTx });
+			if (speedSamples.length > MATRIX_COLS) speedSamples.shift();
+		};
+
 		// Persistent interactive controls so 3s polls never drop user clicks
 		var heroStatusHost = E('div', { 'class': 'sr-hero-status' });
 		var heroNodeHost = E('div', { 'class': 'sr-hero-node' });
-		var heroMetaHost = E('div', { 'class': 'sr-hero-meta' });
+		var heroSignalHost = E('span', { 'class': 'sr-led-bars', 'aria-hidden': 'true' });
+		var downValEl = E('span', { 'class': 'sr-speed-val' }, '0.00');
+		var downUnitEl = E('span', { 'class': 'sr-speed-unit' }, 'KB/s');
+		var upValEl = E('span', { 'class': 'sr-speed-val' }, '0.00');
+		var upUnitEl = E('span', { 'class': 'sr-speed-unit' }, 'KB/s');
+		var heroInsetHost = E('div', { 'class': 'sr-inset-strip' });
 		var switchHintEl = E('span', { 'class': 'sr-switch-hint' });
 		var switchBtn = E('button', {
 			'type': 'button',
@@ -132,15 +250,32 @@ return view.extend({
 		});
 
 		var heroCardEl = E('div', { 'class': 'sr-card sr-hero' }, [
-			E('div', { 'class': 'sr-hero-left' }, [
-				heroStatusHost,
-				heroNodeHost,
-				heroMetaHost
+			E('div', { 'class': 'sr-hero-top' }, [
+				E('div', { 'class': 'sr-hero-left' }, [
+					heroStatusHost,
+					heroNodeHost
+				]),
+				E('div', { 'class': 'sr-hero-right' }, [
+					E('span', { 'class': 'sr-sample-meta' }, _('最近 32 次采样')),
+					heroSignalHost,
+					E('div', { 'class': 'sr-switch-group' }, [
+						switchHintEl,
+						switchBtn
+					])
+				])
 			]),
-			E('div', { 'class': 'sr-hero-right' }, [
-				switchBtn,
-				switchHintEl
-			])
+			E('div', { 'class': 'sr-speed-grid' }, [
+				E('div', { 'class': 'sr-speed-block' }, [
+					E('div', { 'class': 'sr-speed-label is-down' }, _('↓ 实时下载')),
+					E('div', { 'class': 'sr-speed-reading' }, [downValEl, downUnitEl])
+				]),
+				E('div', { 'class': 'sr-speed-block' }, [
+					E('div', { 'class': 'sr-speed-label is-up' }, _('↑ 实时上传')),
+					E('div', { 'class': 'sr-speed-reading' }, [upValEl, upUnitEl])
+				])
+			]),
+			E('div', { 'class': 'sr-matrix-wrap' }, [matrixSvg]),
+			heroInsetHost
 		]);
 
 		var modeBadgeHost = E('span');
@@ -223,18 +358,45 @@ return view.extend({
 				nodeLineChildren.push(E('span', { 'class': 'sr-muted sr-mono' }, textNode(activeNodeObj.server + ':' + activeNodeObj.port)));
 			}
 
+			recordTrafficSample(api, fullRun);
+			downValEl.textContent = lastDownParts.value;
+			downUnitEl.textContent = lastDownParts.unit;
+			upValEl.textContent = lastUpParts.value;
+			upUnitEl.textContent = lastUpParts.unit;
+			renderMatrix();
+
+			var sigCount = fullRun ? 6 : (degraded ? 3 : 0);
+			var sigTone = fullRun ? 'green' : (degraded ? 'amber' : 'ink');
+			var sigTicks = [];
+			for (var stIdx = 0; stIdx < 6; stIdx++) {
+				sigTicks.push(E('span', {
+					'class': 'sr-led-tick' + (stIdx < sigCount ? (' is-on-' + sigTone) : '')
+				}));
+			}
+			dom.content(heroSignalHost, sigTicks);
+
 			dom.content(heroStatusHost, statusBadges);
 			dom.content(heroNodeHost, nodeLineChildren);
-			heroMetaHost.textContent =
-				'↑ ' + naiveRpc.formatBytes(api.tx_bytes) +
-				'   ↓ ' + naiveRpc.formatBytes(api.rx_bytes) +
-				'   ·   ' + _('运行时长 ') + naiveRpc.formatDuration(api.uptime_secs);
+			dom.content(heroInsetHost, [
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-inset-k' }, _('累计')),
+					E('span', { 'class': 'sr-inset-v' }, textNode('↓ ' + naiveRpc.formatBytes(api.rx_bytes) + '  ↑ ' + naiveRpc.formatBytes(api.tx_bytes)))
+				]),
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-inset-k' }, _('连接')),
+					E('span', { 'class': 'sr-inset-v' }, textNode('TCP ' + (api.active_tcp || 0) + ' / UDP ' + (api.active_udp || 0)))
+				]),
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-inset-k' }, _('运行')),
+					E('span', { 'class': 'sr-inset-v' }, textNode(naiveRpc.formatDuration(api.uptime_secs)))
+				])
+			]);
 
 			switchBtn.className = 'sr-switch' + (enabled ? ' is-on' : '') + (isToggling ? ' is-busy' : '');
 			switchBtn.disabled = isToggling;
 			switchBtn.setAttribute('aria-checked', enabled ? 'true' : 'false');
 			switchBtn.setAttribute('aria-label', enabled ? _('关闭代理总开关') : _('开启代理总开关'));
-			switchHintEl.textContent = isToggling ? _('切换中...') : (enabled ? _('总开关已开启') : _('总开关已关闭'));
+			switchHintEl.textContent = isToggling ? _('切换中') : (enabled ? 'ON' : 'OFF');
 		};
 
 		var renderRoutingRow = function(force) {
@@ -288,18 +450,24 @@ return view.extend({
 
 			var mkChip = function(label, item) {
 				var badgeEl;
+				var ledLit = 0;
+				var ledTone = 'green';
 				if (probeState.running) {
 					badgeEl = E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('探测中...'));
 				} else if (probeState.error) {
 					badgeEl = E('span', { 'class': 'sr-badge sr-badge-red', 'title': probeState.error }, _('请求失败'));
+					ledLit = 1; ledTone = 'red';
 				} else if (!probeState.data) {
 					badgeEl = E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('未测'));
 				} else if (item && item.ok) {
+					var info = latencyToLed(true, item.latency_ms);
+					ledLit = info.lit; ledTone = info.tone;
 					badgeEl = E('span', {
 						'class': 'sr-badge ' + naiveRpc.latencyClass(true, item.latency_ms)
 					}, item.latency_ms + ' ms');
 				} else {
 					var detail = (item && item.detail) || 'timeout';
+					ledLit = 1; ledTone = 'red';
 					badgeEl = E('span', {
 						'class': 'sr-badge sr-badge-red',
 						'title': detail
@@ -308,7 +476,10 @@ return view.extend({
 
 				return E('div', { 'class': 'sr-probe-chip' }, [
 					E('span', { 'class': 'sr-probe-name' }, label),
-					badgeEl
+					E('div', { 'class': 'sr-probe-right' }, [
+						mkLedBars(ledLit, ledTone),
+						badgeEl
+					])
 				]);
 			};
 
@@ -467,20 +638,28 @@ return view.extend({
 				var isBackup = (!isActive && node.id === backupId);
 				var lat = nodeLatency[node.id] || { state: 'idle', ms: 0, detail: '' };
 
-				var latBadge;
+				var latRightEl;
 				if (lat.state === 'testing') {
-					latBadge = E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('测速中...'));
+					latRightEl = E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('测速中...'));
 				} else if (lat.state === 'ok') {
-					latBadge = E('span', {
-						'class': 'sr-badge ' + naiveRpc.latencyClass(true, lat.ms)
-					}, lat.ms + ' ms');
+					var latLed = latencyToLed(true, lat.ms);
+					latRightEl = E('span', { 'class': 'sr-node-lat-group' }, [
+						mkLedBars(latLed.lit, latLed.tone),
+						E('span', {
+							'class': 'sr-badge ' + naiveRpc.latencyClass(true, lat.ms)
+						}, lat.ms + ' ms')
+					]);
 				} else if (lat.state === 'fail') {
-					latBadge = E('span', {
-						'class': 'sr-badge sr-badge-red',
-						'title': lat.detail || 'timeout'
-					}, _('超时'));
+					var failLed = latencyToLed(false, 0);
+					latRightEl = E('span', { 'class': 'sr-node-lat-group' }, [
+						mkLedBars(failLed.lit, failLed.tone),
+						E('span', {
+							'class': 'sr-badge sr-badge-red',
+							'title': lat.detail || 'timeout'
+						}, _('超时'))
+					]);
 				} else {
-					latBadge = E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('未测'));
+					latRightEl = E('span', { 'class': 'sr-badge sr-badge-neutral' }, _('未测'));
 				}
 
 				var badges = [
@@ -522,7 +701,7 @@ return view.extend({
 						])
 					]),
 					E('div', { 'class': 'sr-row-right' }, [
-						latBadge,
+						latRightEl,
 						E('button', {
 							'type': 'button',
 							'class': 'sr-btn sr-btn-ghost sr-btn-sm',
@@ -662,20 +841,22 @@ return view.extend({
 			if (!force && key === lastVersionKey) return;
 			lastVersionKey = key;
 
-			dom.content(versionStripHost, E('div', { 'class': 'sr-row' }, [
-				E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' }, [
-					E('span', {}, _('内核版本')),
-					E('span', { 'class': 'sr-badge ' + (st.naive_exists ? 'sr-badge-green' : 'sr-badge-red') },
-						textNode('naive: ' + (st.naive_version || _('未安装')))),
-					E('span', { 'class': 'sr-badge sr-badge-neutral' },
-						textNode('router: ' + (st.router_version || _('未安装'))))
+			dom.content(versionStripHost, E('div', { 'class': 'sr-inset-strip sr-version-strip' + (st.naive_exists ? ' is-connected' : ' is-red') }, [
+				E('div', { 'class': 'sr-version-items' }, [
+					E('span', { 'class': 'sr-inset-item' }, [
+						E('span', { 'class': 'sr-dot sr-dot-sm ' + (st.naive_exists ? 'is-green' : 'is-red') }),
+						E('span', { 'class': 'sr-inset-k' }, 'NAIVE'),
+						E('span', { 'class': 'sr-inset-v' }, textNode(st.naive_version || _('未安装')))
+					]),
+					E('span', { 'class': 'sr-inset-item' }, [
+						E('span', { 'class': 'sr-inset-k' }, 'ROUTER'),
+						E('span', { 'class': 'sr-inset-v' }, textNode(st.router_version || _('未安装')))
+					])
 				]),
-				E('div', { 'class': 'sr-row-right' }, [
-					E('a', {
-						'class': 'sr-link',
-						'href': routeUrl('admin/services/naive-uot/update')
-					}, _('检查更新 / 安装内核 →'))
-				])
+				E('a', {
+					'class': 'sr-link',
+					'href': routeUrl('admin/services/naive-uot/update')
+				}, _('检查更新 / 安装内核 →'))
 			]));
 		};
 
@@ -707,7 +888,10 @@ return view.extend({
 		var groupedControlCard = E('div', { 'class': 'sr-card' }, [
 			E('div', { 'class': 'sr-row sr-row-stack' }, [
 				E('div', { 'class': 'sr-row-top' }, [
-					E('div', { 'class': 'sr-row-label' }, _('全局路由')),
+					E('div', { 'class': 'sr-row-label' }, [
+						E('span', { 'class': 'sr-idx' }, '[01]'),
+						E('span', {}, _('全局路由'))
+					]),
 					modeBadgeHost
 				]),
 				modePillsHost
@@ -715,7 +899,10 @@ return view.extend({
 			E('div', { 'class': 'sr-row sr-row-stack' }, [
 				E('div', { 'class': 'sr-row-top' }, [
 					E('div', {}, [
-						E('div', { 'class': 'sr-row-label' }, _('连通性测试')),
+						E('div', { 'class': 'sr-row-label' }, [
+							E('span', { 'class': 'sr-idx' }, '[02]'),
+							E('span', {}, _('连通性与测速'))
+						]),
 						connectivitySubHost
 					]),
 					E('div', { 'class': 'sr-row-right' }, [
@@ -731,7 +918,7 @@ return view.extend({
 			E('div', { 'class': 'sr-header' }, [
 				E('div', {}, [
 					E('h2', { 'class': 'sr-header-title' }, [
-						E('span', {}, _('Naive UoT')),
+						E('span', { 'class': 'sr-header-title-mono' }, 'NAIVE UOT'),
 						E('span', { 'class': 'sr-badge sr-badge-blue' }, 'OpenWrt')
 					]),
 					E('div', { 'class': 'sr-header-sub' },
@@ -766,7 +953,10 @@ return view.extend({
 
 			E('div', { 'class': 'sr-section-bar' }, [
 				E('div', { 'style': 'display:flex;align-items:center;gap:8px;' }, [
-					E('span', { 'class': 'sr-section-title' }, _('本地节点')),
+					E('span', { 'class': 'sr-section-title' }, [
+						E('span', { 'class': 'sr-idx' }, '[03]'),
+						E('span', {}, _('本地节点'))
+					]),
 					nodeCountHost
 				]),
 				E('a', {
@@ -777,7 +967,10 @@ return view.extend({
 			nodeListHost,
 
 			E('div', { 'class': 'sr-section-bar' }, [
-				E('span', { 'class': 'sr-section-title' }, _('实时遥测与规则统计'))
+				E('span', { 'class': 'sr-section-title' }, [
+					E('span', { 'class': 'sr-idx' }, '[04]'),
+					E('span', {}, _('实时遥测与规则统计'))
+				])
 			]),
 			statGridHost,
 			versionStripHost

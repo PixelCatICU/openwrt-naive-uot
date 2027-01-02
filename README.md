@@ -10,6 +10,21 @@
 
 ---
 
+## 界面预览
+
+采用 U60 工业硬件遥测设计语言，内置 **Warm Obsidian 暗色** 与 **Warm Matte Paper 亮色** 双主题自适应切换（实时 32×8 点阵吞吐曲线、6 段 LED 信号条、左色条状态仪表条与等宽数值排版）：
+
+### 桌面端总览（暗色主题）
+![OpenWrt LuCI 暗色桌面总览](docs/screenshots/luci-desktop-overview.png)
+
+### 移动端三屏联动（总览 / 节点与分流 / 日志与更新）
+![OpenWrt LuCI 移动端三屏展示](docs/screenshots/luci-mobile-showcase.png)
+
+### 桌面端总览（亮色主题）
+![OpenWrt LuCI 亮色桌面总览](docs/screenshots/luci-light-overview.png)
+
+---
+
 ## 系统架构
 
 ```mermaid

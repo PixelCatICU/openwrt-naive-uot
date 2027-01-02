@@ -28,18 +28,19 @@ return view.extend({
 
 		ui.showModal(_('批量导入节点（URI / JSON）'), [
 			E('div', { 'class': 'sr-page sr-modal-body' }, [
+				E('div', { 'class': 'sr-modal-kicker' }, '[IMPORT] naive+https / naive+quic · JSON'),
 				E('p', { 'class': 'sr-muted', 'style': 'margin:0 0 10px;' },
 					_('支持每行一条 naive+https:// 或 naive+quic:// 链接，也支持直接粘贴 PixelCatICU/forwardproxy 导出的 JSON 配置块。')),
 				textarea,
 				E('div', { 'class': 'sr-btn-row', 'style': 'justify-content:flex-end;' }, [
 					E('button', {
 						'type': 'button',
-						'class': 'sr-btn sr-btn-ghost',
+						'class': 'sr-btn sr-btn-ghost sr-btn-sm',
 						'click': ui.hideModal
 					}, _('取消')),
 					E('button', {
 						'type': 'button',
-						'class': 'sr-btn sr-btn-primary',
+						'class': 'sr-btn sr-btn-primary sr-btn-sm',
 						'click': ui.createHandlerFn(this, function() {
 							var text = textarea.value.trim();
 							if (!text) {
@@ -70,7 +71,7 @@ return view.extend({
 		naiveRpc.ensureStyles();
 
 		var m, s, o;
-		var summaryHost = E('div', { 'class': 'sr-row-label', 'style': 'flex-wrap:wrap;' });
+		var summaryHost = E('div', { 'class': 'sr-inset-strip' });
 
 		var getActiveSec = function() {
 			return uci.get('naive-uot', 'main', 'active_node') || '';
@@ -94,16 +95,23 @@ return view.extend({
 				if (sec['.name'] === backupSec) backupRemark = label;
 			});
 
-			var summaryBadges = [
-				E('span', { 'class': 'sr-badge sr-badge-neutral' }, String(nodeCount) + _(' 个节点')),
-				activeRemark
-					? E('span', { 'class': 'sr-badge sr-badge-blue' }, textNode(_('主节点: ') + activeRemark))
-					: E('span', { 'class': 'sr-badge sr-badge-amber' }, _('未选择主节点'))
+			summaryHost.className = 'sr-inset-strip' + (activeRemark ? ' is-connected' : (nodeCount > 0 ? ' is-amber' : ''));
+			var summaryItems = [
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-dot sr-dot-sm ' + (activeRemark ? 'is-green' : (nodeCount > 0 ? 'is-amber' : '')) }),
+					E('span', { 'class': 'sr-inset-k' }, _('节点总数')),
+					E('span', { 'class': 'sr-inset-v' }, String(nodeCount))
+				]),
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-inset-k' }, _('主用节点')),
+					E('span', { 'class': 'sr-inset-v' }, textNode(activeRemark || _('未选择')))
+				]),
+				E('span', { 'class': 'sr-inset-item' }, [
+					E('span', { 'class': 'sr-inset-k' }, _('备用节点')),
+					E('span', { 'class': 'sr-inset-v' }, textNode(backupRemark || _('未设置')))
+				])
 			];
-			if (backupRemark) {
-				summaryBadges.push(E('span', { 'class': 'sr-badge sr-badge-amber' }, textNode(_('备用: ') + backupRemark)));
-			}
-			dom.content(summaryHost, summaryBadges);
+			dom.content(summaryHost, summaryItems);
 		};
 
 		var setBtnLabel = function(btn, text) {
@@ -385,6 +393,7 @@ return view.extend({
 
 			var importPanel = E('div', { 'class': 'sr-card sr-card-pad', 'style': 'display:none;' }, [
 				E('div', { 'class': 'sr-field-head' }, [
+					E('span', { 'class': 'sr-idx' }, '[01]'),
 					E('span', {}, _('批量导入节点（URI / JSON）')),
 					E('span', { 'class': 'sr-badge sr-badge-blue' }, 'naive+https / quic')
 				]),
@@ -425,34 +434,56 @@ return view.extend({
 
 			renderSummary();
 
-			var headerCard = E('div', { 'class': 'sr-card' }, [
-				E('div', { 'class': 'sr-row' }, [
-					summaryHost,
-					E('div', { 'class': 'sr-row-right' }, [
-						E('button', {
-							'type': 'button',
-							'class': 'sr-btn sr-btn-primary sr-btn-sm',
-							'click': function() {
-								var open = (importPanel.style.display === 'none');
-								importPanel.style.display = open ? 'block' : 'none';
-								if (open) inlineTa.focus();
-							}
-						}, _('批量导入 URI / JSON')),
-						E('button', {
-							'type': 'button',
-							'class': 'sr-btn sr-btn-ghost sr-btn-sm',
-							'click': ui.createHandlerFn(self, self.showImportModal)
-						}, _('弹窗导入')),
-						E('a', {
-							'class': 'sr-btn sr-btn-ghost sr-btn-sm',
-							'href': routeUrl('admin/services/naive-uot/overview')
-						}, _('返回总览'))
-					])
+			var topHeader = E('div', { 'class': 'sr-header' }, [
+				E('div', {}, [
+					E('h2', { 'class': 'sr-header-title' }, [
+						E('span', { 'class': 'sr-header-title-mono' }, 'NAIVE UOT'),
+						E('span', { 'class': 'sr-badge sr-badge-blue' }, 'NODES')
+					]),
+					E('div', { 'class': 'sr-header-sub' },
+						_('支持手动添加/编辑 NaiveProxy + UoT 节点，或一键导入 PixelCatICU/forwardproxy 导出的链接与 JSON。'))
+				]),
+				E('div', { 'class': 'sr-header-actions' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'sr-btn sr-btn-primary sr-btn-sm',
+						'click': function() {
+							var open = (importPanel.style.display === 'none');
+							importPanel.style.display = open ? 'block' : 'none';
+							if (open) inlineTa.focus();
+						}
+					}, _('批量导入 URI / JSON')),
+					E('button', {
+						'type': 'button',
+						'class': 'sr-btn sr-btn-ghost sr-btn-sm',
+						'click': ui.createHandlerFn(self, self.showImportModal)
+					}, _('弹窗导入')),
+					E('a', {
+						'class': 'sr-btn sr-btn-ghost sr-btn-sm',
+						'href': routeUrl('admin/services/naive-uot/overview')
+					}, _('返回总览 →'))
 				])
 			]);
 
-			var anchor = nodeEl.children[2] || null;
-			nodeEl.insertBefore(headerCard, anchor);
+			var summaryCard = E('div', { 'class': 'sr-card sr-card-pad' }, [summaryHost]);
+
+			var oldH2 = nodeEl.querySelector(':scope > h2');
+			var oldDescr = nodeEl.querySelector(':scope > .cbi-map-descr');
+			if (oldH2) oldH2.parentNode.replaceChild(topHeader, oldH2);
+			else nodeEl.insertBefore(topHeader, nodeEl.firstChild);
+			if (oldDescr) oldDescr.parentNode.removeChild(oldDescr);
+
+			var firstSection = nodeEl.querySelector(':scope > .cbi-section');
+			if (firstSection) {
+				var secTitle = firstSection.querySelector(':scope > h3, :scope > legend');
+				if (secTitle && !secTitle.querySelector('.sr-idx')) {
+					secTitle.insertBefore(textNode(' '), secTitle.firstChild);
+					secTitle.insertBefore(E('span', { 'class': 'sr-idx' }, '[02]'), secTitle.firstChild);
+				}
+			}
+
+			var anchor = firstSection || null;
+			nodeEl.insertBefore(summaryCard, anchor);
 			nodeEl.insertBefore(importPanel, anchor);
 			return nodeEl;
 		});
