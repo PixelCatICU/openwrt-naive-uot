@@ -450,7 +450,7 @@ fn default_probe_port() -> u16 {
     80
 }
 fn default_dns_listen() -> String {
-    "127.0.0.1:5353".to_string()
+    "127.0.0.1:5335".to_string()
 }
 fn default_fakeip_v4() -> String {
     "198.18.0.0/15".to_string()

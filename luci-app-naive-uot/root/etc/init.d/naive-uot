@@ -55,10 +55,10 @@ is_router_running() {
 
 setup_dnsmasq() {
 	dns_enabled="$(uci -q get naive-uot.dns.enabled || echo 1)"
-	dns_port="$(uci -q get naive-uot.dns.listen_port || echo 5353)"
+	dns_port="$(uci -q get naive-uot.dns.listen_port || echo 5335)"
 	case "$dns_port" in
-		''|*[!0-9]*) dns_port=5353 ;;
-		*) [ "$dns_port" -ge 1 ] && [ "$dns_port" -le 65535 ] || dns_port=5353 ;;
+		''|*[!0-9]*) dns_port=5335 ;;
+		*) [ "$dns_port" -ge 1 ] && [ "$dns_port" -le 65535 ] || dns_port=5335 ;;
 	esac
 
 	if [ "$dns_enabled" != "1" ]; then

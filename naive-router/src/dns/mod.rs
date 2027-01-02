@@ -416,6 +416,7 @@ impl SplitDnsService {
     pub async fn serve(self: Arc<Self>) -> io::Result<()> {
         let udp = Arc::new(UdpSocket::bind(&self.cfg.listen).await?);
         let tcp = TcpListener::bind(&self.cfg.listen).await?;
+        eprintln!("[dns] listening on {} (mode={:?})", self.cfg.listen, self.cfg.mode);
 
         let self_tcp = self.clone();
         tokio::spawn(async move {

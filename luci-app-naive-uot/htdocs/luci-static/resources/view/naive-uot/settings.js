@@ -142,6 +142,13 @@ return view.extend({
 		o.value('fakeip', _('FakeIP 模式（198.18.0.0/15，首包零延迟，出站自动反查防 SSRF 拦截）'));
 		o.default = 'realip';
 
+		o = s.option(form.Value, 'listen_port', _('内置分流 DNS 监听端口'));
+		o.depends('enabled', '1');
+		o.datatype = 'range(1,65535)';
+		o.default = '5335';
+		o.rmempty = false;
+		o.description = _('dnsmasq 上游指向 127.0.0.1:<端口>，默认 5335（避免与 avahi-daemon / umdns 占用的 mDNS 5353 端口冲突）。');
+
 		o = s.option(form.Value, 'cn_servers', _('国内直连上游 DNS（空格分隔）'));
 		o.default = '223.5.5.5:53 119.29.29.29:53';
 

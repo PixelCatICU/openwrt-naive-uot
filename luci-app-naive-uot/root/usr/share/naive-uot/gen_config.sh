@@ -402,7 +402,7 @@ fi
 
 # DNS & Rules UCI values (read CN_DNS early so resolve_host_ips can use configured CN DNS)
 DNS_ENABLED="$(uci -q get naive-uot.dns.enabled || echo 1)"
-DNS_PORT="$(san_uint "$(uci -q get naive-uot.dns.listen_port || echo 5353)" 5353 1 65535)"
+DNS_PORT="$(san_uint "$(uci -q get naive-uot.dns.listen_port || echo 5335)" 5335 1 65535)"
 DNS_MODE="$(uci -q get naive-uot.dns.mode || echo realip)"
 case "$DNS_MODE" in
 	realip|fakeip) ;;

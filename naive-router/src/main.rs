@@ -147,10 +147,10 @@ async fn run_daemon(cfg: RouterConfig) {
     // 1. Start Split DNS
     if cfg.dns.enabled {
         let dns_svc = dns.clone();
+        let listen_addr = cfg.dns.listen.clone();
         tokio::spawn(async move {
-            eprintln!("[dns] listening on {} (mode={:?})", cfg.dns.listen, cfg.dns.mode);
             if let Err(e) = dns_svc.serve().await {
-                eprintln!("[dns] error: {e}");
+                eprintln!("[dns] failed to bind/serve on {listen_addr}: {e}");
             }
         });
     }

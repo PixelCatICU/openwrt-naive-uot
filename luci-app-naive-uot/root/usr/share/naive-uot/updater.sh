@@ -11,7 +11,7 @@ META_DIR="/etc/naive-uot/rules/.meta"
 LOG_FILE="/tmp/naive-uot-update.log"
 TMP_DIR="/tmp/naive-uot-upd.$$"
 LOCK_DIR="/var/lock/naive-uot-upd.lock"
-PKG_VERSION="1.2.6"
+PKG_VERSION="1.2.7"
 
 mkdir -p "$RULES_DIR" "$META_DIR" "$TMP_DIR"
 trap 'rm -rf "$TMP_DIR"; if [ "$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "$LOCK_DIR"; fi' EXIT INT TERM

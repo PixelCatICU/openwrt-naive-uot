@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-VERSION="${VERSION:-1.2.6-1}"
+VERSION="${VERSION:-1.2.7-1}"
 APK_BIN="${APK_BIN:-$(command -v apk || echo /tmp/apk-tools-host/bin/apk)}"
 SKIP_BUILD="${SKIP_BUILD:-1}"
 
@@ -299,6 +299,9 @@ exit 0
 """
     luci_postinst = b"""#!/bin/sh
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
+if [ "$(uci -q get naive-uot.dns.listen_port 2>/dev/null || true)" = "5353" ]; then
+	uci set naive-uot.dns.listen_port='5335' && uci commit naive-uot 2>/dev/null || true
+fi
 touch /www/luci-static/resources/naive-uot/rpc.js /www/luci-static/resources/view/naive-uot/* 2>/dev/null || true
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null || true
 /etc/init.d/rpcd reload >/dev/null 2>&1 || true
